@@ -78,6 +78,7 @@ Never commit `.env` files, user secrets, real provider secrets or JWT signing ke
 ## Git
 
 - Stage 1 lands on `main`. Each later stage gets its own branch (`stage/2-ingestion`, `stage/3-delivery`, …) and is merged into `main` through a pull request when `dotnet test` and CI pass.
+- After an implementation, refactor or multi-file fix, run the `code-review` agent (`.claude/agents/code-review.md`) before committing; `/code-review` runs the same review. For changes to signature checks, secrets, authentication, the outbox transaction or deduplication, run it once more with `model: sonnet` and list first the findings both runs raised. Review output is a proposal: show it to the user and apply nothing unasked.
 - Commit in small, meaningful steps. Subjects are one imperative sentence without a prefix, for example "Verify HMAC signatures over the raw request body".
 
 ## CI/CD and hosting
