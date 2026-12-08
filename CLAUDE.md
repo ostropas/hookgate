@@ -1,0 +1,74 @@
+# HookGate
+
+ASP.NET Core (.NET 10) webhook ingestion gateway. It accepts signed webhooks from several providers for several tenants, verifies and deduplicates them, stores each one durably in PostgreSQL together with an outbox record, publishes it to Kafka and delivers it to subscribers with retries and a dead-letter queue. A portfolio project: correctness, explicit trade-offs and measured numbers matter more than feature count.
+
+[README.md](README.md) is the reference for architecture, trade-offs, configuration and benchmark results. Read the relevant section before changing behaviour, and update it in the same change.
+
+## Commands
+
+- Build: `dotnet build` (solution `HookGate.slnx`; warnings are errors).
+- Test: `dotnet test`. Tests run on Microsoft.Testing.Platform (set in `global.json`). Integration tests start PostgreSQL (and later Kafka and Redis) in Testcontainers, so Docker must be running. Unit tests only: `dotnet test --project tests/HookGate.UnitTests`. Add or update a test with every behaviour change.
+- Run against local infrastructure: `docker compose up -d postgres`, then `dotnet run --project src/HookGate.Api` (Development, `http://localhost:8080`).
+- Full stack: `docker compose up -d --build --wait`, then `curl localhost:8080/health/ready`.
+
+Configuration comes from `appsettings*.json`, environment variables (`ConnectionStrings__Postgres`, `Ingestion__SignatureTolerance`, …) and, in Development, `dotnet user-secrets`. Every options class is validated at startup; a bad value stops the process instead of failing the first request.
+
+## Layout
+
+| Path | What it is | Status |
+|---|---|---|
+| `src/HookGate.Api` | HTTP host: ingestion endpoints, admin API under JWT, health checks | exists |
+| `src/HookGate.Core` | No ASP.NET or infrastructure dependencies: models, HMAC verification, timestamp window, provider definitions, interfaces | stage 2 |
+| `src/HookGate.Infrastructure` | EF Core `DbContext` and migrations, hot-path SQL, outbox, Kafka producer, Redis | stage 2–4 |
+| `src/HookGate.Worker` | Outbox publisher and delivery dispatcher | stage 3 |
+| `tests/HookGate.UnitTests` | xUnit v3, no I/O | exists |
+| `tests/HookGate.IntegrationTests` | `WebApplicationFactory` plus Testcontainers; one container per assembly via `AssemblyFixture` | exists |
+| `bench/HookGate.Benchmarks` | BenchmarkDotNet for the hot path | stage 7 |
+| `load/k6` | k6 scenarios, run with `docker run grafana/k6` | stage 7 |
+
+Dependencies point inwards: `Api` and `Worker` → `Infrastructure` → `Core`. `Core` never references ASP.NET Core, EF Core, Npgsql, Kafka or Redis.
+
+Ingestion path: `POST /webhooks/{provider}/{tenant}` → read raw body (size-limited) → resolve tenant secrets → verify timestamp window and HMAC → dedup → one transaction: insert webhook + insert outbox row → `202`. Publish path (Worker): `LISTEN` wake-up or poll → `SELECT … FOR UPDATE SKIP LOCKED` → produce to Kafka → mark outbox row published. Delivery path (Worker): consume → POST to subscriber → record attempt → retry with backoff or move to dead-letter.
+
+## Invariants
+
+- **Verify before anything else.** The signature is computed over the raw body bytes exactly as received, before any JSON parsing, and compared with `CryptographicOperations.FixedTimeEquals`. A failed check returns the same `401` whatever the cause (unknown tenant, bad signature, stale timestamp), so responses don't leak which part was wrong.
+- **Up to two active secrets per tenant and provider.** During rotation a signature is accepted if it matches either one.
+- **No success response before commit.** The webhook row and its outbox row are written in one PostgreSQL transaction; the request returns `2xx` only after that commit. Kafka is never on the request path.
+- **The unique index `(tenant_id, provider, delivery_id)` is the source of truth for deduplication.** Redis `SET NX EX` is only a fast pre-check. If Redis is down or wrong, the index still decides; a duplicate is answered with `200` and not stored again.
+- **At-least-once, not exactly-once.** The outbox may publish a row twice and the dispatcher may deliver an event twice. Every event carries a stable id; consumers and our own handlers must be idempotent on it.
+- **Trace context crosses the broker.** `traceparent` goes into Kafka message headers on produce and is restored on consume.
+- **Time comes from `TimeProvider`.** No `DateTime.UtcNow` in code that makes decisions; tests use a fake clock. Stored times are UTC (`timestamptz`).
+- **Errors are problem details.** A `500` never carries exception details in its body.
+- **Never log secrets or webhook bodies.** Log tenant, provider, delivery id and outcome.
+
+## Conventions
+
+Follow these unless the task is to change them:
+
+- Minimal APIs grouped with `MapGroup`, no controllers.
+- Options classes with DataAnnotations, a source-generated `[OptionsValidator]` and `ValidateOnStart()`.
+- Logging through `ILogger` with source-generated `[LoggerMessage]` methods in a `Log` class per area; message templates with named placeholders, never string interpolation. JSON console output outside Development.
+- PostgreSQL through EF Core for the admin side and migrations; raw SQL or Dapper on the hot path only where a benchmark shows it pays off. Schema changes only through new EF Core migrations; partitioning and `LISTEN/NOTIFY` triggers go in migrations as raw SQL.
+- Kafka through `Confluent.Kafka` directly, no MassTransit.
+- `System.Threading.Channels` for in-process queues; no hand-written object pools.
+- Tests hit real PostgreSQL, Kafka and Redis in Testcontainers, not in-memory fakes of the database.
+- Package versions live only in `Directory.Packages.props` (central package management). Shared build settings live in `Directory.Build.props`.
+- Types are `internal sealed` unless something outside the assembly needs them. Test names read as sentences: `Ready_is_unavailable_when_postgres_is_unreachable`.
+- Code, comments, README and commit messages are in English.
+
+## Ask before changing
+
+- The public ingestion contract: paths, signature and timestamp headers, status codes, problem-details body.
+- A migration that is already committed. Add a new migration instead of editing an old one.
+- NuGet packages and their versions.
+- `Dockerfile`, `compose.yaml` and `.github/`.
+- Creating a GitHub repository, pushing, or making the repository public.
+
+Never commit `.env` files, user secrets, real provider secrets or JWT signing keys. Test secrets live in test code or the compose file and are marked as such.
+
+## Git
+
+- Stage 1 lands on `main`. Each later stage gets its own branch (`stage/2-ingestion`, `stage/3-delivery`, …) and is merged into `main` when `dotnet test` and CI pass.
+- Commit in small, meaningful steps. Subjects are one imperative sentence without a prefix, for example "Verify HMAC signatures over the raw request body".
+- GitHub Actions (`.github/workflows/ci.yml`) builds, runs all tests including Testcontainers, and checks that the compose stack comes up healthy.
