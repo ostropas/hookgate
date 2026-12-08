@@ -13,7 +13,7 @@ flowchart LR
     P[Webhook providers] -->|signed POST| API[HookGate.Api]
     O[Operator] -->|admin REST, Entra ID token| API
     API <-->|cache, dedup pre-check, rate limits| R[(Redis)]
-    API -->|webhook + outbox row, one transaction| PG[(PostgreSQL)]
+    API -->|dedup key + webhook + outbox row, one transaction| PG[(PostgreSQL)]
     PG -->|LISTEN/NOTIFY, SKIP LOCKED| W[HookGate.Worker]
     W <-->|publish / consume| K[(Kafka)]
     W -->|HTTP, resilience pipeline| S[Subscribers]
@@ -21,7 +21,7 @@ flowchart LR
     K -.->|phase 2: Kafka engine| CH[(ClickHouse)]
 ```
 
-**Ingestion** (`HookGate.Api`, *planned*): `POST /webhooks/{provider}/{tenant}` reads the raw body with a size limit, resolves the tenant's secrets, checks the timestamp window and the HMAC signature, deduplicates by delivery id, and writes the webhook and an outbox row in one PostgreSQL transaction. Only after the commit does it answer `202`.
+**Ingestion** (`HookGate.Api`, *planned*): `POST /webhooks/{provider}/{tenant}` reads the raw body with a size limit, resolves the tenant's secrets, checks the timestamp window and the HMAC signature, and writes the deduplication key, the webhook and an outbox row in one PostgreSQL transaction. A delivery id that is already stored makes the request a duplicate, and nothing is written again. Only after the commit does it answer `202`.
 
 **Publishing** (`HookGate.Worker`, *planned*): the outbox publisher wakes on `NOTIFY` (with a slow poll as a safety net), claims rows with `SELECT … FOR UPDATE SKIP LOCKED` so several replicas can run side by side, produces them to Kafka and marks them published.
 
@@ -56,7 +56,7 @@ Every step can repeat: a provider retries after a timeout, the publisher may cra
 
 ### Why Redis when there is a unique index
 
-The unique index on `(tenant_id, provider, delivery_id)` is the source of truth for deduplication: it is transactional and survives restarts. Redis `SET NX EX` sits in front of it as a cheap filter, so a burst of provider retries is rejected without opening a database transaction. Redis alone would not be enough: keys expire, can be evicted, and can be lost on failover. If Redis is unavailable, requests fall through to the index and the outcome is the same, only slower. Redis also caches tenant secrets (invalidated by the admin API) and backs a rate limiter shared by all API replicas.
+The unique index on `(tenant_id, provider, delivery_id)` is the source of truth for deduplication: it is transactional and survives restarts. It sits on a table of its own, for the reason given in [Storage layout](#storage-layout). Redis `SET NX EX` sits in front of it as a cheap filter, so a burst of provider retries is rejected without opening a database transaction. Redis alone would not be enough: keys expire, can be evicted, and can be lost on failover. If Redis is unavailable, requests fall through to the index and the outcome is the same, only slower. Redis also caches tenant secrets (invalidated by the admin API) and backs a rate limiter shared by all API replicas.
 
 ### Why Kafka
 
@@ -74,7 +74,13 @@ The admin API is a pure OAuth 2.0 resource server: `AddJwtBearer` with the Entra
 
 ### Storage layout
 
-The deliveries table is partitioned by time. Old data is removed by dropping whole partitions, which is instant and leaves no bloat for `VACUUM`, unlike large `DELETE`s. Webhook bodies are stored as `jsonb`, with a GIN index only where the admin API searches inside them. EF Core serves the admin side and migrations; the hot ingestion path may use hand-written SQL where a benchmark shows it pays off.
+The deliveries table is partitioned by time. Old data is removed by dropping whole partitions, which is instant and leaves no bloat for `VACUUM`, unlike large `DELETE`s.
+
+Partitioning rules out the obvious place for the deduplication index. PostgreSQL requires a unique index on a partitioned table to include the partition key, and with the receive time in the index a retry that arrives later would never collide with the original. So the key `(tenant_id, provider, delivery_id)` lives in a small table that is not partitioned. Ingestion inserts the key with `ON CONFLICT DO NOTHING` in the same transaction as the webhook and the outbox row. No inserted row means a duplicate, and when two replicas receive the same delivery at once the index decides, not a check made before the insert.
+
+Keys are kept for a deduplication window that is longer than any provider's retry schedule, then deleted in small batches. The rows are narrow, so this is the one place where `DELETE` costs less than a second partitioning scheme. A redelivery that arrives after the window is stored as a new webhook.
+
+Webhook bodies are stored as `jsonb`, with a GIN index only where the admin API searches inside them. EF Core serves the admin side and migrations; the hot ingestion path may use hand-written SQL where a benchmark shows it pays off.
 
 ## Getting started
 
