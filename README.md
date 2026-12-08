@@ -11,12 +11,12 @@ The point of the project is the hard parts of ingestion done properly: a success
 ```mermaid
 flowchart LR
     P[Webhook providers] -->|signed POST| API[HookGate.Api]
-    O[Operator] -->|admin REST, JWT| API
+    O[Operator] -->|admin REST, Entra ID token| API
     API <-->|cache, dedup pre-check, rate limits| R[(Redis)]
     API -->|webhook + outbox row, one transaction| PG[(PostgreSQL)]
     PG -->|LISTEN/NOTIFY, SKIP LOCKED| W[HookGate.Worker]
     W <-->|publish / consume| K[(Kafka)]
-    W -->|HTTP, retries, backoff| S[Subscribers]
+    W -->|HTTP, resilience pipeline| S[Subscribers]
     W -->|attempts, statuses, dead-letter| PG
     K -.->|phase 2: Kafka engine| CH[(ClickHouse)]
 ```
@@ -25,7 +25,9 @@ flowchart LR
 
 **Publishing** (`HookGate.Worker`, *planned*): the outbox publisher wakes on `NOTIFY` (with a slow poll as a safety net), claims rows with `SELECT … FOR UPDATE SKIP LOCKED` so several replicas can run side by side, produces them to Kafka and marks them published.
 
-**Delivery** (`HookGate.Worker`, *planned*): the dispatcher consumes events, POSTs them to subscriber endpoints, records every attempt, retries with exponential backoff and moves events that keep failing to a dead-letter table, from which an operator can replay them through the admin API.
+**Delivery** (`HookGate.Worker`, *planned*): the dispatcher consumes events, POSTs them to subscriber endpoints through a typed `HttpClient` with a resilience pipeline, records every attempt, schedules retries with exponential backoff in PostgreSQL and moves events that keep failing to a dead-letter table, from which an operator can replay them through the admin API.
+
+**Administration** (`HookGate.Api`, *planned*): a REST API for tenants, providers, secret rotation, delivery history and replay. It accepts bearer tokens issued by Microsoft Entra ID and authorizes by app role.
 
 ### Modules
 
@@ -59,6 +61,16 @@ The unique index on `(tenant_id, provider, delivery_id)` is the source of truth 
 ### Why Kafka
 
 Kafka keeps events after they are consumed, so a dispatcher bug can be fixed and events replayed from an offset. Consumer groups spread delivery across Worker replicas. In phase 2, ClickHouse reads the same topic through its Kafka table engine for delivery analytics without any extra .NET code. RabbitMQ would also fit a pure task queue, and per-message retries are simpler there; here replay and the second consumer weighed more. The client is `Confluent.Kafka` without an abstraction layer, so producer settings such as idempotence and `acks=all` stay visible.
+
+### Two retry layers, on purpose
+
+Delivery to a subscriber is retried at two levels with different jobs. Inside one attempt, the standard resilience handler from `Microsoft.Extensions.Http.Resilience` (Polly) covers blips: a per-try timeout, a few retries with jitter over seconds, and a circuit breaker so a dead subscriber isn't hammered. Its total timeout stays well below the Kafka consumer's `max.poll.interval.ms`, so a slow subscriber can't get the Worker kicked out of its consumer group. If the attempt still fails, the next try is scheduled in PostgreSQL with exponential backoff over minutes to hours, and after the last one the event moves to the dead-letter table. That state survives Worker restarts and deploys, which in-memory retries can't. Keeping the layers separate avoids multiplied retries: nothing else on the path retries.
+
+Polly also retries `POST`. That is acceptable here because delivery is at-least-once anyway and every request carries the event id for the subscriber to deduplicate on.
+
+### Admin authentication with Microsoft Entra ID
+
+The admin API is a pure OAuth 2.0 resource server: `AddJwtBearer` with the Entra ID authority and audience, signing keys fetched through OIDC discovery, and authorization policies on the app roles `admin` (changes) and `viewer` (read-only). There is no login endpoint, no token issuing and no identity container to run, so the gateway holds no passwords or signing keys. Integration tests sign tokens with a test key by overriding the JwtBearer options, so neither tests nor CI need Entra ID; for local runs `dotnet user-jwts` issues development tokens with the same roles.
 
 ### Storage layout
 
@@ -139,8 +151,8 @@ Not measured yet. Stage 7 adds BenchmarkDotNet for the hot path (signature verif
 |---|---|---|
 | 1 | Solution, Minimal API, validated options, logging, health checks, Compose, CI | done |
 | 2 | Ingestion: per-provider endpoints, HMAC with two active secrets, timestamp window, dedup, webhook and outbox in one transaction, time-partitioned deliveries table | next |
-| 3 | Publishing and delivery: outbox publisher → Kafka → dispatcher, retries with backoff, dead-letter, statuses; images in GHCR; first deploy to the VPS | planned |
-| 4 | Admin API under JWT: tenants, providers, secret rotation, deliveries, replay | planned |
+| 3 | Publishing and delivery: outbox publisher → Kafka → dispatcher, typed `HttpClient` with the standard resilience handler, scheduled retries with backoff in PostgreSQL, dead-letter, statuses; images in GHCR; first deploy to the VPS | planned |
+| 4 | Admin API secured by Microsoft Entra ID (bearer tokens, app roles `admin` and `viewer`): tenants, providers, secret rotation, deliveries, replay | planned |
 | 5 | Redis: tenant config and secret cache with invalidation, `SET NX EX` pre-check, distributed rate limiting | planned |
 | 6 | Observability: OpenTelemetry traces across Kafka, metrics, Grafana | planned |
 | 7 | Performance: BenchmarkDotNet and k6, numbers and hardware in this README | planned |
