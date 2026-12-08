@@ -23,6 +23,3 @@ app.Lifetime.ApplicationStarted.Register(() =>
 });
 
 await app.RunAsync();
-
-// Exposes the entry point to WebApplicationFactory<Program> in integration tests.
-public partial class Program;

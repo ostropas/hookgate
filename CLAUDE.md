@@ -55,6 +55,7 @@ Follow these unless the task is to change them:
 - Tests hit real PostgreSQL, Kafka and Redis in Testcontainers, not in-memory fakes of the database.
 - Package versions live only in `Directory.Packages.props` (central package management). Shared build settings live in `Directory.Build.props`.
 - Types are `internal sealed` unless something outside the assembly needs them. Test names read as sentences: `Ready_is_unavailable_when_postgres_is_unreachable`.
+- Comments: as few as possible. Write one only where the code cannot show why: a non-obvious constraint, a workaround, or a deliberate choice someone would otherwise "fix". Don't restate what the code does, don't add XML doc comments to internal types or self-explanatory members, and don't add section banners. Names and tests carry the explanation; architecture and trade-offs go in the README.
 - Code, comments, README and commit messages are in English.
 
 ## Ask before changing

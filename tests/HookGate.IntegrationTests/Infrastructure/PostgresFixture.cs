@@ -4,7 +4,6 @@ using Testcontainers.PostgreSql;
 
 namespace HookGate.IntegrationTests.Infrastructure;
 
-/// <summary>One PostgreSQL container shared by every test in the assembly.</summary>
 public sealed class PostgresFixture : IAsyncLifetime
 {
     public const string Image = "postgres:18-alpine";

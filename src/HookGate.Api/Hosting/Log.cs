@@ -1,9 +1,5 @@
 namespace HookGate.Api.Hosting;
 
-/// <summary>
-/// Source-generated log methods: message templates with named placeholders,
-/// no string interpolation and no boxing when the level is disabled.
-/// </summary>
 internal static partial class Log
 {
     [LoggerMessage(EventId = 1000, Level = LogLevel.Information,

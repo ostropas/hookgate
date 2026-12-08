@@ -6,12 +6,9 @@ namespace HookGate.Api.Hosting;
 
 internal static class PostgresRegistration
 {
-    /// <summary>
-    /// Registers one pooled <see cref="NpgsqlDataSource"/> for the process. It is built lazily from
-    /// validated options, so tests and containers can supply the connection string through any config source.
-    /// </summary>
     public static IServiceCollection AddPostgres(this IServiceCollection services)
     {
+        // Built from options at resolve time, not from IConfiguration at startup, so test overrides apply.
         services.AddSingleton(sp =>
         {
             var options = sp.GetRequiredService<IOptions<DatabaseOptions>>().Value;

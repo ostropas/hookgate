@@ -11,8 +11,7 @@ internal static class HealthChecks
 
     public static IServiceCollection AddHookGateHealthChecks(this IServiceCollection services)
     {
-        // AddNpgSql() without a connection string resolves the NpgsqlDataSource from DI,
-        // so the probe uses the same pool and settings as the application.
+        // Without a connection string AddNpgSql() uses the NpgsqlDataSource from DI, i.e. the app's own pool.
         services.AddHealthChecks()
             .AddNpgSql(name: "postgres", tags: [ReadyTag], timeout: TimeSpan.FromSeconds(3));
 
@@ -21,15 +20,13 @@ internal static class HealthChecks
 
     public static IEndpointRouteBuilder MapHookGateHealthChecks(this IEndpointRouteBuilder endpoints)
     {
-        // Liveness: the process is up and serving requests. No dependency checks, so a database
-        // outage never makes the orchestrator restart healthy pods.
+        // No dependency checks: a database outage must not make the orchestrator restart healthy pods.
         endpoints.MapHealthChecks("/health/live", new HealthCheckOptions
         {
             Predicate = _ => false,
             ResponseWriter = WriteResponseAsync,
         });
 
-        // Readiness: dependencies are reachable; traffic should be routed here.
         endpoints.MapHealthChecks("/health/ready", new HealthCheckOptions
         {
             Predicate = check => check.Tags.Contains(ReadyTag),

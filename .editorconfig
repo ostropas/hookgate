@@ -388,15 +388,11 @@ dotnet_naming_style.s_camelcase.word_separator =
 dotnet_naming_style.s_camelcase.capitalization = camel_case
 
 
-# ---------------------------------------------------------------------------
 # HookGate project rules
-# ---------------------------------------------------------------------------
 [*.cs]
 # ASP.NET Core has no SynchronizationContext; ConfigureAwait(false) is noise here.
 dotnet_diagnostic.CA2007.severity = none
 
 [tests/**.cs]
-# Test names read as sentences: Method_condition_result.
 dotnet_diagnostic.CA1707.severity = none
-# xUnit needs public test classes.
 dotnet_diagnostic.CA1515.severity = none
