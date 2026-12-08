@@ -19,12 +19,14 @@ Configuration comes from `appsettings*.json`, environment variables (`Connection
 |---|---|---|
 | `src/HookGate.Api` | HTTP host: ingestion endpoints, admin API under JWT, health checks | exists |
 | `src/HookGate.Core` | No ASP.NET or infrastructure dependencies: models, HMAC verification, timestamp window, provider definitions, interfaces | stage 2 |
-| `src/HookGate.Infrastructure` | EF Core `DbContext` and migrations, hot-path SQL, outbox, Kafka producer, Redis | stage 2–4 |
+| `src/HookGate.Infrastructure` | EF Core `DbContext` and migrations, hot-path SQL, outbox, Kafka producer, Redis | stage 2–5 |
 | `src/HookGate.Worker` | Outbox publisher and delivery dispatcher | stage 3 |
 | `tests/HookGate.UnitTests` | xUnit v3, no I/O | exists |
 | `tests/HookGate.IntegrationTests` | `WebApplicationFactory` plus Testcontainers; one container per assembly via `AssemblyFixture` | exists |
 | `bench/HookGate.Benchmarks` | BenchmarkDotNet for the hot path | stage 7 |
 | `load/k6` | k6 scenarios, run with `docker run grafana/k6` | stage 7 |
+| `deploy/` | `compose.prod.yaml` and `Caddyfile` for the VPS; Helm chart and Argo CD application at stage 9 | stage 3 |
+| `.github/workflows` | `ci.yml`, `ai-review.yml`, `deploy.yml` | stage 1–3 |
 
 Dependencies point inwards: `Api` and `Worker` → `Infrastructure` → `Core`. `Core` never references ASP.NET Core, EF Core, Npgsql, Kafka or Redis.
 
@@ -63,13 +65,40 @@ Follow these unless the task is to change them:
 - The public ingestion contract: paths, signature and timestamp headers, status codes, problem-details body.
 - A migration that is already committed. Add a new migration instead of editing an old one.
 - NuGet packages and their versions.
-- `Dockerfile`, `compose.yaml` and `.github/`.
+- `Dockerfile`, `compose.yaml`, `deploy/` and `.github/`.
+- Anything on the VPS: firewall, users, Caddy, secrets. Deploy only through `deploy.yml`.
 - Creating a GitHub repository, pushing, or making the repository public.
 
 Never commit `.env` files, user secrets, real provider secrets or JWT signing keys. Test secrets live in test code or the compose file and are marked as such.
 
 ## Git
 
-- Stage 1 lands on `main`. Each later stage gets its own branch (`stage/2-ingestion`, `stage/3-delivery`, …) and is merged into `main` when `dotnet test` and CI pass.
+- Stage 1 lands on `main`. Each later stage gets its own branch (`stage/2-ingestion`, `stage/3-delivery`, …) and is merged into `main` through a pull request when `dotnet test` and CI pass.
 - Commit in small, meaningful steps. Subjects are one imperative sentence without a prefix, for example "Verify HMAC signatures over the raw request body".
-- GitHub Actions (`.github/workflows/ci.yml`) builds, runs all tests including Testcontainers, and checks that the compose stack comes up healthy.
+
+## CI/CD and hosting
+
+Pipelines run on GitHub Actions; the system runs on one rented VPS.
+
+- `ci.yml`, on pull requests and pushes to `main`: build, unit and integration tests (Testcontainers on GitHub-hosted runners), compose smoke test. From stage 3 a push to `main` also publishes the `api` and `worker` images to GHCR, tagged with the commit SHA.
+- `ai-review.yml`, on pull requests: one AI review comment, updated per push; non-blocking unless `AI_REVIEW_BLOCKING` is set. Needs the `GEMINI_API_KEY` secret.
+- `deploy.yml`, on a `v*` tag or a manual run, through the GitHub Environment `production` with required approval. Over SSH the VPS pulls the images for that SHA, runs `docker compose -f deploy/compose.prod.yaml up -d --wait`, and rolls back to the previous SHA if `/health/ready` does not become healthy. CD never builds; it only deploys an image that CI has tested.
+- VPS: Docker Compose behind Caddy with automatic HTTPS. Only ports 22, 80 and 443 are open; PostgreSQL, Kafka, Redis and Grafana are never exposed publicly. A dedicated `deploy` user without sudo; its SSH key lives only in the `production` environment secrets. Application secrets live in a `.env` on the server with mode `600`, never in the repository.
+- No self-hosted runners: the repository is public, and code from a fork's pull request must never run on the server.
+- Stage 9 moves the VPS to single-node k3s with a Helm chart in `deploy/` synced by Argo CD. Compose stays for local development.
+
+## Roadmap
+
+Stages in the agreed order. Update the status when a stage is merged.
+
+| Stage | Scope | Status |
+|---|---|---|
+| 1 | Solution, Minimal API, validated options, logging, health checks, Compose, CI | in progress |
+| 2 | Ingestion: per-provider endpoints, HMAC with two active secrets, timestamp window, dedup, webhook and outbox in one transaction, time-partitioned deliveries table | planned |
+| 3 | Publishing and delivery: outbox publisher → Kafka → dispatcher, retries with backoff, dead-letter, statuses; images in GHCR; first deploy to the VPS | planned |
+| 4 | Admin API under JWT: tenants, providers, secret rotation, deliveries, replay | planned |
+| 5 | Redis: tenant config and secret cache with invalidation from the admin API, `SET NX EX` pre-check, distributed rate limiting | planned |
+| 6 | Observability: OpenTelemetry traces across Kafka, metrics, `grafana/otel-lgtm` | planned |
+| 7 | Performance: BenchmarkDotNet and k6, numbers and hardware in the README | planned |
+| 8 | Optional: ClickHouse reading Kafka through the Kafka table engine, Grafana dashboard | optional |
+| 9 | Optional: k3s, Helm chart and Argo CD on the VPS | optional |
