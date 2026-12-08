@@ -126,7 +126,7 @@ Unit tests need nothing. Integration tests start PostgreSQL in Docker through Te
 ## CI/CD
 
 - **CI** (`.github/workflows/ci.yml`) runs on every pull request and push to `main`: Release build with warnings as errors, all tests including Testcontainers, and a smoke test that brings up the Compose stack and waits for `/health/ready`.
-- **AI review** (*planned*): one review comment per pull request, updated on every push.
+- **AI review** (`.github/workflows/ai-review.yml`) runs on pull requests: Gemini reviews the diff against the invariants and conventions in `CLAUDE.md` and keeps one comment per pull request, updated on every push with which earlier problems were fixed. It is a second opinion, not a gate.
 - **Deployment** (*planned*): images go to GHCR tagged with the commit SHA. A tagged release or a manual run, after approval in the `production` environment, deploys that exact image to a VPS over SSH with Docker Compose behind Caddy, and rolls back automatically if the new version does not become ready.
 
 ## Performance
