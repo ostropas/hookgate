@@ -93,8 +93,8 @@ Stages in the agreed order. Update the status when a stage is merged.
 
 | Stage | Scope | Status |
 |---|---|---|
-| 1 | Solution, Minimal API, validated options, logging, health checks, Compose, CI | in progress |
-| 2 | Ingestion: per-provider endpoints, HMAC with two active secrets, timestamp window, dedup, webhook and outbox in one transaction, time-partitioned deliveries table | planned |
+| 1 | Solution, Minimal API, validated options, logging, health checks, Compose, CI | done |
+| 2 | Ingestion: per-provider endpoints, HMAC with two active secrets, timestamp window, dedup, webhook and outbox in one transaction, time-partitioned deliveries table | next |
 | 3 | Publishing and delivery: outbox publisher → Kafka → dispatcher, retries with backoff, dead-letter, statuses; images in GHCR; first deploy to the VPS | planned |
 | 4 | Admin API under JWT: tenants, providers, secret rotation, deliveries, replay | planned |
 | 5 | Redis: tenant config and secret cache with invalidation from the admin API, `SET NX EX` pre-check, distributed rate limiting | planned |
