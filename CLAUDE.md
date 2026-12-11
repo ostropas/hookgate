@@ -10,6 +10,7 @@ ASP.NET Core (.NET 10) webhook ingestion gateway. It accepts signed webhooks fro
 - Test: `dotnet test`. Tests run on Microsoft.Testing.Platform (set in `global.json`). Integration tests start PostgreSQL (and later Kafka and Redis) in Testcontainers, so Docker must be running. Unit tests only: `dotnet test --project tests/HookGate.UnitTests`. Add or update a test with every behaviour change.
 - Run against local infrastructure: `docker compose up -d postgres`, then `dotnet run --project src/HookGate.Api` (Development, `http://localhost:8080`).
 - Full stack: `docker compose up -d --build --wait`, then `curl localhost:8080/health/ready`.
+- New migration: `dotnet tool restore`, then `dotnet ef migrations add <Name> --project src/HookGate.Infrastructure --startup-project src/HookGate.Infrastructure --output-dir Persistence/Migrations`. `Database:MigrateOnStartup` applies migrations when the API starts; it is on in Development and in `compose.yaml`.
 
 Configuration comes from `appsettings*.json`, environment variables (`ConnectionStrings__Postgres`, `Ingestion__SignatureTolerance`, …) and, in Development, `dotnet user-secrets`. Every options class is validated at startup; a bad value stops the process instead of failing the first request.
 
@@ -18,8 +19,8 @@ Configuration comes from `appsettings*.json`, environment variables (`Connection
 | Path | What it is | Status |
 |---|---|---|
 | `src/HookGate.Api` | HTTP host: ingestion endpoints, admin API (Entra ID bearer tokens), health checks | exists |
-| `src/HookGate.Core` | No ASP.NET or infrastructure dependencies: models, HMAC verification, timestamp window, provider definitions, interfaces | stage 2 |
-| `src/HookGate.Infrastructure` | EF Core `DbContext` and migrations, hot-path SQL, outbox, Kafka producer, Redis | stage 2–5 |
+| `src/HookGate.Core` | No ASP.NET or infrastructure dependencies: models, HMAC verification, timestamp window, provider definitions, interfaces | exists |
+| `src/HookGate.Infrastructure` | EF Core `DbContext` and migrations, hot-path SQL, outbox, Kafka producer, Redis | exists; Kafka and Redis at stage 3–5 |
 | `src/HookGate.Worker` | Outbox publisher and delivery dispatcher | stage 3 |
 | `tests/HookGate.UnitTests` | xUnit v3, no I/O | exists |
 | `tests/HookGate.IntegrationTests` | `WebApplicationFactory` plus Testcontainers; one container per assembly via `AssemblyFixture` | exists |
@@ -99,8 +100,8 @@ Stages in the agreed order. Update the status when a stage is merged.
 | Stage | Scope | Status |
 |---|---|---|
 | 1 | Solution, Minimal API, validated options, logging, health checks, Compose, CI | done |
-| 2 | Ingestion: per-provider endpoints, HMAC with two active secrets, timestamp window, dedup, webhook and outbox in one transaction, time-partitioned deliveries table | next |
-| 3 | Publishing and delivery: outbox publisher → Kafka → dispatcher, typed `HttpClient` with the standard resilience handler, scheduled retries with backoff in PostgreSQL, dead-letter, statuses; images in GHCR; first deploy to the VPS | planned |
+| 2 | Ingestion: per-provider endpoints, HMAC with two active secrets, timestamp window, dedup, webhook and outbox in one transaction, time-partitioned deliveries table | done |
+| 3 | Publishing and delivery: outbox publisher → Kafka → dispatcher, typed `HttpClient` with the standard resilience handler, scheduled retries with backoff in PostgreSQL, dead-letter, statuses; images in GHCR; first deploy to the VPS | next |
 | 4 | Admin API secured by Microsoft Entra ID (bearer tokens, app roles `admin` and `viewer`): tenants, providers, secret rotation, deliveries, replay | planned |
 | 5 | Redis: tenant config and secret cache with invalidation from the admin API, `SET NX EX` pre-check, distributed rate limiting | planned |
 | 6 | Observability: OpenTelemetry traces across Kafka, metrics, `grafana/otel-lgtm` | planned |
