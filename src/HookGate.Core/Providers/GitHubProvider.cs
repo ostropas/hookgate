@@ -2,7 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 
 namespace HookGate.Core.Providers;
 
-public sealed class GitHubProvider : WebhookProvider
+internal sealed class GitHubProvider : WebhookProvider
 {
     public const string SignatureHeader = "X-Hub-Signature-256";
     public const string DeliveryHeader = "X-GitHub-Delivery";

@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace HookGate.Core.Providers;
 
-public sealed class StripeProvider : WebhookProvider
+internal sealed class StripeProvider : WebhookProvider
 {
     public const string SignatureHeader = "Stripe-Signature";
 
