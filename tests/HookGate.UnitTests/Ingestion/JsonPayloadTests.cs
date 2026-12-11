@@ -17,6 +17,8 @@ public sealed class JsonPayloadTests
 
     [Theory]
     [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("\r\n\t ")]
     [InlineData("{")]
     [InlineData("{'a':1}")]
     [InlineData("payload=%7B%7D")]
