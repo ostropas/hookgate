@@ -23,6 +23,7 @@ services:
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=hookgate;Username=hookgate;Password=hookgate"
+      Database__MigrateOnStartup: "true"
     ports:
       - "8080:8080"
     depends_on:

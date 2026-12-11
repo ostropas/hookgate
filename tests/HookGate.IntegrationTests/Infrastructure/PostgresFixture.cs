@@ -1,3 +1,6 @@
+using HookGate.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
 using Testcontainers.PostgreSql;
 
 [assembly: AssemblyFixture(typeof(HookGate.IntegrationTests.Infrastructure.PostgresFixture))]
@@ -9,10 +12,38 @@ public sealed class PostgresFixture : IAsyncLifetime
     public const string Image = "postgres:18-alpine";
 
     private readonly PostgreSqlContainer _container = new PostgreSqlBuilder(Image).Build();
+    private NpgsqlDataSource? _dataSource;
 
     public string ConnectionString => _container.GetConnectionString();
 
-    public async ValueTask InitializeAsync() => await _container.StartAsync();
+    public NpgsqlDataSource DataSource => _dataSource ?? throw new InvalidOperationException("The fixture is not initialized.");
 
-    public ValueTask DisposeAsync() => _container.DisposeAsync();
+    public async ValueTask InitializeAsync()
+    {
+        await _container.StartAsync();
+        _dataSource = NpgsqlDataSource.Create(ConnectionString);
+
+        var options = new DbContextOptionsBuilder<HookGateDbContext>().UseNpgsql(_dataSource).Options;
+        await using var context = new HookGateDbContext(options);
+        await context.Database.MigrateAsync();
+    }
+
+    public async Task<string> CreateEmptyDatabaseAsync(CancellationToken cancellationToken)
+    {
+        var name = $"empty_{Guid.NewGuid():n}";
+        await using var command = DataSource.CreateCommand($"CREATE DATABASE {name}");
+        await command.ExecuteNonQueryAsync(cancellationToken);
+
+        return new NpgsqlConnectionStringBuilder(ConnectionString) { Database = name }.ConnectionString;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_dataSource is not null)
+        {
+            await _dataSource.DisposeAsync();
+        }
+
+        await _container.DisposeAsync();
+    }
 }

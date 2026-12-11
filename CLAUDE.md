@@ -10,6 +10,7 @@ ASP.NET Core (.NET 10) webhook ingestion gateway. It accepts signed webhooks fro
 - Test: `dotnet test`. Tests run on Microsoft.Testing.Platform (set in `global.json`). Integration tests start PostgreSQL (and later Kafka and Redis) in Testcontainers, so Docker must be running. Unit tests only: `dotnet test --project tests/HookGate.UnitTests`. Add or update a test with every behaviour change.
 - Run against local infrastructure: `docker compose up -d postgres`, then `dotnet run --project src/HookGate.Api` (Development, `http://localhost:8080`).
 - Full stack: `docker compose up -d --build --wait`, then `curl localhost:8080/health/ready`.
+- New migration: `dotnet tool restore`, then `dotnet ef migrations add <Name> --project src/HookGate.Infrastructure --startup-project src/HookGate.Infrastructure --output-dir Persistence/Migrations`. `Database:MigrateOnStartup` applies migrations when the API starts; it is on in Development and in `compose.yaml`.
 
 Configuration comes from `appsettings*.json`, environment variables (`ConnectionStrings__Postgres`, `Ingestion__SignatureTolerance`, …) and, in Development, `dotnet user-secrets`. Every options class is validated at startup; a bad value stops the process instead of failing the first request.
 
@@ -18,8 +19,8 @@ Configuration comes from `appsettings*.json`, environment variables (`Connection
 | Path | What it is | Status |
 |---|---|---|
 | `src/HookGate.Api` | HTTP host: ingestion endpoints, admin API (Entra ID bearer tokens), health checks | exists |
-| `src/HookGate.Core` | No ASP.NET or infrastructure dependencies: models, HMAC verification, timestamp window, provider definitions, interfaces | stage 2 |
-| `src/HookGate.Infrastructure` | EF Core `DbContext` and migrations, hot-path SQL, outbox, Kafka producer, Redis | stage 2–5 |
+| `src/HookGate.Core` | No ASP.NET or infrastructure dependencies: models, HMAC verification, timestamp window, provider definitions, interfaces | exists |
+| `src/HookGate.Infrastructure` | EF Core `DbContext` and migrations, hot-path SQL, outbox, Kafka producer, Redis | exists; Kafka and Redis at stage 3–5 |
 | `src/HookGate.Worker` | Outbox publisher and delivery dispatcher | stage 3 |
 | `tests/HookGate.UnitTests` | xUnit v3, no I/O | exists |
 | `tests/HookGate.IntegrationTests` | `WebApplicationFactory` plus Testcontainers; one container per assembly via `AssemblyFixture` | exists |
@@ -30,14 +31,14 @@ Configuration comes from `appsettings*.json`, environment variables (`Connection
 
 Dependencies point inwards: `Api` and `Worker` → `Infrastructure` → `Core`. `Core` never references ASP.NET Core, EF Core, Npgsql, Kafka or Redis.
 
-Ingestion path: `POST /webhooks/{provider}/{tenant}` → read raw body (size-limited) → resolve tenant secrets → verify timestamp window and HMAC → dedup → one transaction: insert webhook + insert outbox row → `202`. Publish path (Worker): `LISTEN` wake-up or poll → `SELECT … FOR UPDATE SKIP LOCKED` → produce to Kafka → mark outbox row published. Delivery path (Worker): consume → POST to subscriber through the resilience pipeline → record attempt → schedule a retry with backoff in PostgreSQL or move to dead-letter.
+Ingestion path: `POST /webhooks/{provider}/{tenant}` → read raw body (size-limited) → resolve tenant secrets → verify timestamp window and HMAC → one transaction: insert dedup key (no row inserted means a duplicate) + insert webhook + insert outbox row → `202`. Publish path (Worker): `LISTEN` wake-up or poll → `SELECT … FOR UPDATE SKIP LOCKED` → produce to Kafka → mark outbox row published. Delivery path (Worker): consume → POST to subscriber through the resilience pipeline → record attempt → schedule a retry with backoff in PostgreSQL or move to dead-letter.
 
 ## Invariants
 
 - **Verify before anything else.** The signature is computed over the raw body bytes exactly as received, before any JSON parsing, and compared with `CryptographicOperations.FixedTimeEquals`. A failed check returns the same `401` whatever the cause (unknown tenant, bad signature, stale timestamp), so responses don't leak which part was wrong.
 - **Up to two active secrets per tenant and provider.** During rotation a signature is accepted if it matches either one.
-- **No success response before commit.** The webhook row and its outbox row are written in one PostgreSQL transaction; the request returns `2xx` only after that commit. Kafka is never on the request path.
-- **The unique index `(tenant_id, provider, delivery_id)` is the source of truth for deduplication.** Redis `SET NX EX` is only a fast pre-check. If Redis is down or wrong, the index still decides; a duplicate is answered with `200` and not stored again.
+- **No success response before commit.** The deduplication key, the webhook row and its outbox row are written in one PostgreSQL transaction; the request returns `2xx` only after that commit. Kafka is never on the request path.
+- **The unique index `(tenant_id, provider, delivery_id)` is the source of truth for deduplication.** It lives on its own key table that is not partitioned: a unique index on the time-partitioned deliveries table would have to include the partition key. The key is inserted with `ON CONFLICT DO NOTHING`, never checked first and inserted after. Redis `SET NX EX` is only a fast pre-check. If Redis is down or wrong, the index still decides; a duplicate is answered with `200` and not stored again.
 - **At-least-once, not exactly-once.** The outbox may publish a row twice and the dispatcher may deliver an event twice. Every event carries a stable id; consumers and our own handlers must be idempotent on it.
 - **Two retry layers, never more.** Polly (the standard resilience handler) retries within one delivery attempt, for seconds, and its total timeout stays well below the Kafka consumer's `max.poll.interval.ms`. Retries with backoff over minutes to hours and the dead-letter queue live in PostgreSQL, so they survive Worker restarts. Don't add retries anywhere else on the delivery path.
 - **The admin API only validates tokens; it never issues them.** Tokens come from Microsoft Entra ID; issuer, audience, signature (keys from OIDC discovery) and lifetime are all validated. Every admin endpoint requires an authorization policy based on the app roles `admin` or `viewer`; there is no anonymous admin endpoint.
@@ -99,8 +100,8 @@ Stages in the agreed order. Update the status when a stage is merged.
 | Stage | Scope | Status |
 |---|---|---|
 | 1 | Solution, Minimal API, validated options, logging, health checks, Compose, CI | done |
-| 2 | Ingestion: per-provider endpoints, HMAC with two active secrets, timestamp window, dedup, webhook and outbox in one transaction, time-partitioned deliveries table | next |
-| 3 | Publishing and delivery: outbox publisher → Kafka → dispatcher, typed `HttpClient` with the standard resilience handler, scheduled retries with backoff in PostgreSQL, dead-letter, statuses; images in GHCR; first deploy to the VPS | planned |
+| 2 | Ingestion: per-provider endpoints, HMAC with two active secrets, timestamp window, dedup, webhook and outbox in one transaction, time-partitioned deliveries table | done |
+| 3 | Publishing and delivery: outbox publisher → Kafka → dispatcher, typed `HttpClient` with the standard resilience handler, scheduled retries with backoff in PostgreSQL, dead-letter, statuses; images in GHCR; first deploy to the VPS | next |
 | 4 | Admin API secured by Microsoft Entra ID (bearer tokens, app roles `admin` and `viewer`): tenants, providers, secret rotation, deliveries, replay | planned |
 | 5 | Redis: tenant config and secret cache with invalidation from the admin API, `SET NX EX` pre-check, distributed rate limiting | planned |
 | 6 | Observability: OpenTelemetry traces across Kafka, metrics, `grafana/otel-lgtm` | planned |

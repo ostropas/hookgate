@@ -52,7 +52,9 @@ jobs:
         run: docker compose up --detach --build --wait --wait-timeout 180
 
       - name: Check readiness
-        run: curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 2 http://localhost:8080/health/ready
+        # The API applies migrations before it listens, and "up --wait" only waits for the container to run:
+        # the first attempts can be reset by the port proxy, which curl retries only with --retry-all-errors.
+        run: curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-all-errors --retry-delay 2 http://localhost:8080/health/ready
 
       - name: Show logs
         if: failure()
