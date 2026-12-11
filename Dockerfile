@@ -6,6 +6,8 @@ WORKDIR /src
 # global.json is left out on purpose: it pins the developer's SDK band, the image ships its own.
 COPY Directory.Build.props Directory.Packages.props .editorconfig ./
 COPY src/HookGate.Api/HookGate.Api.csproj src/HookGate.Api/
+COPY src/HookGate.Core/HookGate.Core.csproj src/HookGate.Core/
+COPY src/HookGate.Infrastructure/HookGate.Infrastructure.csproj src/HookGate.Infrastructure/
 RUN dotnet restore src/HookGate.Api/HookGate.Api.csproj
 
 COPY src/ src/
