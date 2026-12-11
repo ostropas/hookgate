@@ -396,3 +396,8 @@ dotnet_diagnostic.CA2007.severity = none
 [tests/**.cs]
 dotnet_diagnostic.CA1707.severity = none
 dotnet_diagnostic.CA1515.severity = none
+
+
+# Scaffolded by dotnet-ef; keeping them as generated avoids re-styling every new migration.
+[**/Migrations/*.cs]
+generated_code = true

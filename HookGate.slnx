@@ -2,6 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/HookGate.Api/HookGate.Api.csproj" />
     <Project Path="src/HookGate.Core/HookGate.Core.csproj" />
+    <Project Path="src/HookGate.Infrastructure/HookGate.Infrastructure.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/HookGate.IntegrationTests/HookGate.IntegrationTests.csproj" />
