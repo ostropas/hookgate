@@ -39,8 +39,9 @@ public sealed class DeliveryPartitions(NpgsqlDataSource dataSource)
 
         // The lock blocks inserts for the few statements below and makes replicas take turns. Without it a row
         // could reach the default partition between the move and the attach, and the attach would fail.
-        // The timeout covers this lock and the one ATTACH takes on the default partition: behind a long
-        // transaction this gives up and is retried, instead of queueing every ingest insert behind itself.
+        // The timeout applies to each lock wait, this one and the one ATTACH makes for the default partition:
+        // behind a long transaction this gives up and is retried, instead of holding ingest inserts back for
+        // as long as that transaction runs.
         await using (var lockParent = new NpgsqlCommand(
             "SET LOCAL lock_timeout = '2s'; LOCK TABLE deliveries IN SHARE ROW EXCLUSIVE MODE", connection, transaction))
         {

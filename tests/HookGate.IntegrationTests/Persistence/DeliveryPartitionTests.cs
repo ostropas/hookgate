@@ -43,10 +43,15 @@ public sealed class DeliveryPartitionTests(PostgresFixture postgres)
     }
 
     [Fact]
-    public async Task Creation_gives_up_behind_a_long_transaction_and_ingestion_goes_on()
+    public async Task Creation_gives_up_behind_a_long_transaction_and_an_insert_made_while_it_waits_is_stored()
     {
+        const string CreatorName = "partition-creator-behind-a-long-transaction";
         var receivedAt = new DateTimeOffset(2035, 5, 15, 12, 0, 0, TimeSpan.Zero);
-        var partitions = new DeliveryPartitions(postgres.DataSource);
+
+        // Its own application name tells this creator's lock wait from those of APIs started by other test classes.
+        await using var creatorDataSource = NpgsqlDataSource.Create(
+            new NpgsqlConnectionStringBuilder(postgres.ConnectionString) { ApplicationName = CreatorName }.ConnectionString);
+        var partitions = new DeliveryPartitions(creatorDataSource);
         var store = new PostgresWebhookStore(postgres.DataSource);
 
         await using (var blocker = await postgres.DataSource.OpenConnectionAsync(TestContext.Current.CancellationToken))
@@ -55,12 +60,18 @@ public sealed class DeliveryPartitionTests(PostgresFixture postgres)
             await using var hold = new NpgsqlCommand("LOCK TABLE deliveries_default IN ACCESS SHARE MODE", blocker, longTransaction);
             await hold.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
 
-            var failure = await Assert.ThrowsAsync<PostgresException>(
-                () => partitions.EnsureAsync(receivedAt, monthsAhead: 0, TestContext.Current.CancellationToken));
+            var creation = Task.Run(() => partitions.EnsureAsync(receivedAt, monthsAhead: 0, TestContext.Current.CancellationToken));
+            while (!creation.IsCompleted && !await IsWaitingForTheDefaultPartitionAsync(CreatorName))
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(20), TestContext.Current.CancellationToken);
+            }
+
             var webhook = NewWebhook(receivedAt);
+            var storing = store.StoreAsync(webhook, TestContext.Current.CancellationToken);
+            var failure = await Assert.ThrowsAsync<PostgresException>(() => creation);
 
             Assert.Equal(PostgresErrorCodes.LockNotAvailable, failure.SqlState);
-            Assert.Equal(StoreOutcome.Stored, await store.StoreAsync(webhook, TestContext.Current.CancellationToken));
+            Assert.Equal(StoreOutcome.Stored, await storing);
             Assert.Equal("deliveries_default", await PartitionOfAsync(webhook.EventId));
         }
 
@@ -106,6 +117,8 @@ public sealed class DeliveryPartitionTests(PostgresFixture postgres)
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
         while (!await ExistsAsync("deliveries_y2034m07", timeout.Token))
         {
+            // The service waits on the fake clock, so an attempt that failed is retried only when the clock moves.
+            clock.Advance(TimeSpan.FromMinutes(1));
             await Task.Delay(TimeSpan.FromMilliseconds(50), timeout.Token);
         }
 
@@ -127,6 +140,19 @@ public sealed class DeliveryPartitionTests(PostgresFixture postgres)
         await using var command = postgres.DataSource.CreateCommand("SELECT tableoid::regclass::text FROM deliveries WHERE id = $1");
         command.Parameters.Add(new NpgsqlParameter { Value = eventId });
         return (string)(await command.ExecuteScalarAsync(TestContext.Current.CancellationToken))!;
+    }
+
+    private async Task<bool> IsWaitingForTheDefaultPartitionAsync(string applicationName)
+    {
+        await using var command = postgres.DataSource.CreateCommand(
+            """
+            SELECT EXISTS (
+                SELECT FROM pg_locks
+                JOIN pg_stat_activity USING (pid)
+                WHERE application_name = $1 AND relation = to_regclass('deliveries_default') AND NOT granted)
+            """);
+        command.Parameters.Add(new NpgsqlParameter { Value = applicationName });
+        return (bool)(await command.ExecuteScalarAsync(TestContext.Current.CancellationToken))!;
     }
 
     private async Task<bool> ExistsAsync(string table, CancellationToken cancellationToken)
