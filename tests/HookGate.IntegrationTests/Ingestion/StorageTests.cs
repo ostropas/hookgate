@@ -47,6 +47,22 @@ public sealed class StorageTests(PostgresFixture postgres) : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_signature_over_the_bytes_as_sent_is_accepted_however_the_json_is_written()
+    {
+        // Spacing, escapes, a non-ASCII character and a number's notation: what parsing and writing the body again would change.
+        const string AsSent = """{ "b" : 1 ,   "a":"é é\/" , "n" : 1.50e+1 }""";
+        await _harness.AddSecretAsync("github", IngestionHarness.Secret);
+
+        using var response = await SendGitHubAsync(IngestionHarness.NewDeliveryId(), AsSent);
+
+        await using var command = postgres.DataSource.CreateCommand("SELECT body ->> 'a' FROM deliveries WHERE tenant_id = $1");
+        command.Parameters.Add(new NpgsqlParameter { Value = _harness.Tenant });
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.Equal("é é/", await command.ExecuteScalarAsync(TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
     public async Task A_body_larger_than_the_initial_read_buffer_is_stored_whole()
     {
         const int PadLength = 100_000;
