@@ -1,0 +1,85 @@
+name: Deploy
+
+# Deploys images that CI built and tested for a commit on main; this workflow never builds.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA on main whose images to deploy
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    env:
+      SHA: ${{ inputs.sha || github.sha }}
+    steps:
+      - name: Name the registry
+        # GHCR repository names are lowercase.
+        run: echo "REGISTRY=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check that the commit is on main
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Not a full commit SHA: $SHA" >&2; exit 1; }
+          git merge-base --is-ancestor "$SHA" origin/main || { echo "$SHA is not on main" >&2; exit 1; }
+
+      - name: Check that CI published both images
+        run: |
+          for image in api worker; do
+            docker manifest inspect "$REGISTRY/hookgate-$image:$SHA" > /dev/null \
+              || { echo "$REGISTRY/hookgate-$image:$SHA does not exist; has CI finished on main?" >&2; exit 1; }
+          done
+
+      - name: Prepare SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # The host key must already be in known_hosts; nothing prompts and nothing is accepted on first sight.
+          cat > ~/.ssh/config << CONFIG
+          Host production
+            HostName $DEPLOY_HOST
+            User deploy
+            IdentityFile ~/.ssh/deploy
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            BatchMode yes
+          CONFIG
+          chmod 600 ~/.ssh/deploy ~/.ssh/known_hosts ~/.ssh/config
+
+      # Each release gets the deploy/ of its own commit, so its files always match its images, and a rollback
+      # runs the previous release with its own files.
+      - name: Copy the deploy files
+        run: |
+          # shellcheck disable=SC2029 # expanded here on purpose; SHA is checked above
+          git archive "$SHA" deploy/compose.prod.yaml deploy/caddy deploy/deploy.sh deploy/.env.example \
+            | ssh production "mkdir -p hookgate/releases/$SHA && tar -x --strip-components=1 -C hookgate/releases/$SHA"
+
+      - name: Deploy
+        run: |
+          # shellcheck disable=SC2029 # expanded here on purpose; SHA is checked above
+          ssh production "HOOKGATE_REGISTRY=$REGISTRY hookgate/releases/$SHA/deploy.sh $SHA"
+
+      - name: Remove the SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy ~/.ssh/config

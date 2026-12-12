@@ -10,6 +10,7 @@ ASP.NET Core (.NET 10) webhook ingestion gateway. It accepts signed webhooks fro
 - Test: `dotnet test`. Tests run on Microsoft.Testing.Platform (set in `global.json`). Integration tests start PostgreSQL and Kafka (and later Redis) in Testcontainers, so Docker must be running. Unit tests only: `dotnet test --project tests/HookGate.UnitTests`. Add or update a test with every behaviour change.
 - Run against local infrastructure: `docker compose up -d --wait postgres kafka`, then `dotnet run --project src/HookGate.Api` (Development, `http://localhost:8080`) and `dotnet run --project src/HookGate.Worker` (health on `http://localhost:8081`, Kafka at `localhost:9094`).
 - Full stack: `docker compose up -d --build --wait`, then `curl localhost:8080/health/ready` and `curl localhost:8081/health/ready`.
+- Production stack on local Docker: `deploy/smoke.sh` deploys it through `deploy/deploy.sh` behind Caddy, checks it from outside and tests the rollback. Needs ports 80 and 443 free.
 - New migration: `dotnet tool restore`, then `dotnet ef migrations add <Name> --project src/HookGate.Infrastructure --startup-project src/HookGate.Infrastructure --output-dir Persistence/Migrations`. `Database:MigrateOnStartup` applies migrations when the API starts; it is on in Development and in `compose.yaml`.
 
 Configuration comes from `appsettings*.json`, environment variables (`ConnectionStrings__Postgres`, `Ingestion__SignatureTolerance`, …) and, in Development, `dotnet user-secrets`. Every options class is validated at startup; a bad value stops the process instead of failing the first request.
@@ -27,8 +28,8 @@ Configuration comes from `appsettings*.json`, environment variables (`Connection
 | `tests/HookGate.IntegrationTests` | `WebApplicationFactory` plus Testcontainers; one container per assembly via `AssemblyFixture`. The Worker is referenced with the alias `worker` (both hosts have a top-level `Program`) | exists |
 | `bench/HookGate.Benchmarks` | BenchmarkDotNet for the hot path | stage 7 |
 | `load/k6` | k6 scenarios, run with `docker run grafana/k6` | stage 7 |
-| `deploy/` | `compose.prod.yaml` and `Caddyfile` for the VPS; Helm chart and Argo CD application at stage 9 | stage 3c |
-| `.github/workflows` | `ci.yml`, `ai-review.yml`, `deploy.yml` | stage 1–3 |
+| `deploy/` | `compose.prod.yaml`, `caddy/Caddyfile`, `deploy.sh` (deploy with rollback), `smoke.sh` and `.env.example` for the VPS; Helm chart and Argo CD application at stage 9 | exists |
+| `.github/workflows` | `ci.yml`, `ai-review.yml`, `deploy.yml` | exists |
 
 Dependencies point inwards: `Api` and `Worker` → `Hosting` and `Infrastructure` → `Core`. `Core` never references ASP.NET Core, EF Core, Npgsql, Kafka or Redis.
 
@@ -48,6 +49,8 @@ Ingestion path: `POST /webhooks/{provider}/{tenant}` → read raw body (size-lim
 - **Subscriber URLs are untrusted.** Outgoing requests go only to `https` URLs, and the address is checked when the connection is made, in the handler's connect callback: anything that is not a public address is refused, redirects are not followed, no environment proxy is used. `Delivery:AllowPrivateNetworks` exists for tests and local runs and is never set in `deploy/`.
 - **Every outgoing request is signed.** Standard Webhooks headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`) with the subscription's secret, signed again on every attempt; up to two active secrets per subscription, as for incoming webhooks.
 - **Trace context crosses the broker.** `traceparent` goes into Kafka message headers on produce and is restored on consume. The fan-out consumer stores it on each delivery row, so attempts continue the same trace.
+- **Ingestion is rate limited before anything else.** A token bucket per client address and a concurrency limit for all clients run before the body is read or the database is touched. `X-Forwarded-For` counts only from `ForwardedHeaders:KnownNetworks`, the proxy's network; never trust it from anywhere else, and with no known network forwarding stays off.
+- **A rollback changes images, never the schema.** The API migrates on start and nothing reverts a migration, so every migration must work with the release before it: expand first, contract one release later.
 - **Time comes from `TimeProvider`.** No `DateTime.UtcNow` in code that makes decisions; tests use a fake clock. Stored times are UTC (`timestamptz`).
 - **Errors are problem details.** A `500` never carries exception details in its body.
 - **Never log secrets or webhook bodies.** Log tenant, provider, delivery id and outcome.
@@ -91,9 +94,9 @@ Never commit `.env` files, user secrets, real provider secrets or JWT signing ke
 
 Pipelines run on GitHub Actions; the system runs on one rented VPS.
 
-- `ci.yml`, on pull requests and pushes to `main`: build, unit and integration tests (Testcontainers on GitHub-hosted runners), compose smoke test. From stage 3c a push to `main` also publishes the `api` and `worker` images to GHCR, tagged with the commit SHA.
+- `ci.yml`, on pull requests and pushes to `main`: build, unit and integration tests (Testcontainers on GitHub-hosted runners), compose smoke test, and `deploy-smoke`, which runs `deploy/smoke.sh`. After all of them pass on a push to `main`, `publish` pushes the `api` and `worker` images to GHCR, tagged only with the full commit SHA.
 - `ai-review.yml`, on pull requests: one AI review comment, updated per push; non-blocking unless `AI_REVIEW_BLOCKING` is set. Needs the `GEMINI_API_KEY` secret.
-- `deploy.yml`, on a `v*` tag or a manual run, through the GitHub Environment `production` with required approval. Over SSH the VPS pulls the images for that SHA, runs `docker compose -f deploy/compose.prod.yaml up -d --wait`, and rolls back to the previous SHA if `/health/ready` does not become healthy. CD never builds; it only deploys an image that CI has tested.
+- `deploy.yml`, on a `v*` tag or a manual run, through the GitHub Environment `production` with required approval. It checks that the commit is on `main` and both images exist, copies `deploy/` of that commit to `releases/<sha>/` over SSH, and runs that release's `deploy.sh <sha>` on the VPS. It pulls the images, starts the stack with that release's files, waits for `/health/ready` of the API and the Worker and for the route through Caddy, and otherwise rolls back to the release in `state/current` with its own files. CD never builds; it only deploys an image built by CI from a commit that passed every check.
 - VPS: Docker Compose behind Caddy with automatic HTTPS. Only ports 22, 80 and 443 are open; PostgreSQL, Kafka, Redis and Grafana are never exposed publicly. A dedicated `deploy` user without sudo; its SSH key lives only in the `production` environment secrets. Application secrets live in a `.env` on the server with mode `600`, never in the repository.
 - Memory: the VPS has 4 GB. Apache Kafka in KRaft mode on one node with the heap capped at 512 MB, not Redpanda. Every container has a memory limit in `deploy/compose.prod.yaml`; the budget is in the README and its figures are estimates until measured at the first deploy.
 - No self-hosted runners: the repository is public, and code from a fork's pull request must never run on the server.
@@ -109,8 +112,8 @@ Stages in the agreed order. Update the status when a stage is merged.
 | 2 | Ingestion: per-provider endpoints, HMAC with two active secrets, timestamp window, dedup, webhook and outbox in one transaction, time-partitioned webhooks table | done |
 | 3a | Publishing: Worker host, Kafka in Compose, outbox publisher with `NOTIFY` wake-up, rows marked published only after the broker's acknowledgement, event envelope with trace context | done |
 | 3b | Delivery: subscriptions and fan-out consumer (offsets committed only after the delivery rows are stored), delivery executor working from PostgreSQL with a lease, a named `HttpClient` with the standard resilience handler per subscriber host, signed outgoing requests, SSRF protection, scheduled retries with backoff, dead letters as a status on the delivery row, retention jobs | done |
-| 3c | Protection and deployment: in-process rate limit on ingestion (`429`), images in GHCR, `deploy/compose.prod.yaml` with per-container memory limits, Caddy, deploy script with rollback and `deploy.yml`, all verified against local Docker | next |
-| 3d | First deploy to the VPS and measured memory in the README | waits for a VPS |
+| 3c | Protection and deployment: in-process rate limit on ingestion (`429`), images in GHCR, `deploy/compose.prod.yaml` with per-container memory limits, Caddy, deploy script with rollback and `deploy.yml`, all verified against local Docker | done |
+| 3d | First deploy to the VPS and measured memory in the README; PostgreSQL backups before real traffic | next, waits for a VPS |
 | 4 | Admin API secured by Microsoft Entra ID (bearer tokens, app roles `admin` and `viewer`): tenants, providers, subscriptions, secret rotation, deliveries, replay | planned |
 | 5 | Redis: tenant config and secret cache with invalidation from the admin API, deduplication pre-check (read before the transaction, written only after the commit), distributed rate limiting | planned |
 | 6 | Observability: OpenTelemetry traces across Kafka, metrics, `grafana/otel-lgtm` | planned |

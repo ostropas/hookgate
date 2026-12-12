@@ -4,7 +4,7 @@ A webhook ingestion gateway on .NET 10. It accepts signed webhooks from several 
 
 The point of the project is the hard parts of ingestion done properly: a success response only after a durable commit, signature checks that don't leak timing, deduplication that survives retries and replica races, delivery semantics stated honestly, and performance claims backed by measurements.
 
-> **Status:** stages 1 and 2 of 7 are done: the skeleton and ingestion. Stage 3 lands in parts; publishing from the outbox to Kafka and delivery to subscribers are in place. Rate limiting and deployment are next. Sections marked *planned* describe the agreed design, not code that exists yet. See [Roadmap](#roadmap).
+> **Status:** stages 1 and 2 of 7 are done: the skeleton and ingestion. Stage 3 lands in parts; publishing from the outbox to Kafka, delivery to subscribers, rate limiting and the deployment pipeline are in place. The first deploy to a VPS is next. Sections marked *planned* describe the agreed design, not code that exists yet. See [Roadmap](#roadmap).
 
 ## Architecture
 
@@ -172,9 +172,18 @@ The trace context that arrives in the Kafka message is stored on the delivery ro
 
 ### Rate limiting
 
-*Planned* for stage 3c, before the first public deploy. Verification has to look up the tenant's secrets, so every request, signed or not, costs a PostgreSQL query. Without a limit, anyone who finds the URL can spend the connection pool.
+Verification has to look up the tenant's secrets, so every request, signed or not, costs a PostgreSQL query. Without a limit, anyone who finds the URL can spend the connection pool.
 
-Stage 3 adds the rate limiter that ships with ASP.NET Core, in process: a token bucket per client address on the ingestion endpoints, applied before the body is read or the database is touched. A request over the limit gets `429` with `Retry-After` and a problem document. Behind Caddy the client address comes from `X-Forwarded-For`, which is trusted only from the proxy's network; otherwise every caller would share one bucket.
+The API uses the rate limiter that ships with ASP.NET Core, in process, with two limits chained on the ingestion endpoints and applied before the body is read or the database is touched:
+
+- a limit on ingestion requests in flight for all callers together (`RateLimit:ConcurrentRequests`, with `RateLimit:QueueLimit` waiting), against a flood from many addresses, which a limit per address can't see. It bounds the work in flight, not connections: the pool's `Maximum Pool Size` does that, and requests beyond it wait for a connection;
+- a token bucket per client address (`RateLimit:PermitsPerSecond`, `RateLimit:Burst`), against one caller sending too much. An IPv4 address is one client; IPv6 clients are counted by their /64 prefix, since one host usually holds a whole /64.
+
+The concurrency limit comes first on purpose: a token taken from the bucket is not given back when a later limiter refuses, so in the other order a request queued for a slot would pay twice. A request over either limit gets `429` with `Retry-After` and a problem document, or no body if it accepts no JSON; health endpoints are never limited.
+
+Behind Caddy the client address comes from `X-Forwarded-For`, which is believed only from the networks in `ForwardedHeaders:KnownNetworks`, the proxy's, and only its last hop; otherwise every caller would share Caddy's bucket, and anyone could pick their own by sending the header. Without known networks, as in tests and the local stack, forwarding is off and the address of the connection counts. ASP.NET Core believes every caller when both of its trust lists are empty, so the API turns the middleware off rather than leaving them empty.
+
+A slow body holds its slot in the concurrency limit while it arrives. Kestrel's minimum request body rate (240 bytes/s after a 5 s grace) closes such connections, so one slow client can't hold slots for long; a limit on connections per address is left for stage 5.
 
 The limit is a guard against floods, not traffic shaping, and it is set well above any provider's real rate: providers send for all their tenants from a few addresses, and not every provider retries a rejected delivery, so a `429` to legitimate traffic can lose a webhook. The limiter counts per replica. Stage 5 replaces it with the Redis-backed limiter shared by all replicas and adds the secret cache, which removes the query for repeated lookups.
 
@@ -267,6 +276,7 @@ Errors are returned as RFC 9457 problem details with a `traceId`.
 | `401` | Verification failed. The response is the same for every cause. |
 | `404` | Unknown provider. |
 | `413` | The body is larger than `Ingestion:MaxBodyBytes`. Checked before the signature, by the declared length and again while reading, so an unsigned caller can make the gateway buffer the limit at most. |
+| `429` | Over the rate limit for the client's address, or too many ingestion requests in flight. `Retry-After` says when to try again; see [Rate limiting](#rate-limiting). Checked before anything else. |
 
 To send a webhook to the local stack, add a secret for a tenant and sign a body with it:
 
@@ -321,6 +331,11 @@ Settings come from `appsettings.json`, environment variables (use `__` as the se
 | `Database:MigrateOnStartup` | `false` | `true`, `false` | Apply pending EF Core migrations before the API starts serving. On in Development and in `compose.yaml` |
 | `Ingestion:SignatureTolerance` | `00:05:00` | 30 s to 1 h | How far a signed timestamp may differ from server time |
 | `Ingestion:MaxBodyBytes` | `262144` | 1 KiB to 10 MiB | Largest accepted webhook body |
+| `RateLimit:PermitsPerSecond` | `50` | 1 to 100000 | Ingestion requests per second per client address (an IPv6 /64), added once a second |
+| `RateLimit:Burst` | `200` | 1 to 1000000, at least `PermitsPerSecond` | Requests one client address may send at once before the rate applies |
+| `RateLimit:ConcurrentRequests` | `64` | 1 to 10000 | Ingestion requests in flight for all clients together |
+| `RateLimit:QueueLimit` | `128` | 0 to 10000 | Requests waiting for a free slot before `429` |
+| `ForwardedHeaders:KnownNetworks` | none | up to 16 networks in CIDR notation | Networks of the reverse proxy, whose `X-Forwarded-For` names the client. As an array: `ForwardedHeaders__KnownNetworks__0=172.30.0.0/24` |
 | `Kafka:BootstrapServers` | none | required by the Worker | Kafka brokers, `host:port` separated by commas |
 | `Kafka:Topic` | `webhooks` | Kafka topic name | Topic the outbox is published to |
 | `Kafka:TopicPartitions` | `3` | 1 to 1000 | Partitions of a topic the Worker creates |
@@ -348,7 +363,7 @@ Settings come from `appsettings.json`, environment variables (use `__` as the se
 | `Retention:Interval` | `01:00:00` | 1 min to 1 day | How often partitions are created and retention runs |
 | `Retention:BatchSize` | `1000` | 100 to 100000 | Rows per `DELETE` |
 
-The `ConnectionStrings`, `Database`, `Ingestion` settings belong to the API (the Worker reads only the connection string); `Kafka`, `Outbox`, `FanOut`, `Delivery` and `Retention` belong to the Worker.
+The `ConnectionStrings`, `Database`, `Ingestion`, `RateLimit` and `ForwardedHeaders` settings belong to the API (the Worker reads only the connection string); `Kafka`, `Outbox`, `FanOut`, `Delivery` and `Retention` belong to the Worker.
 
 Logs are JSON lines on stdout outside Development and single-line text in Development.
 
@@ -366,15 +381,47 @@ The publishing tests run the outbox publisher against real PostgreSQL with a rea
 
 The delivery tests send to a real HTTPS server on loopback with a certificate made for the test; they trust that one certificate and allow private networks, and change nothing else in the Worker's handler. They cover the signature and the envelope, rotation and expiry of subscription secrets, retries on a fake clock until the delivery is dead, a redirect that is not followed, a loopback subscriber refused when private networks are not allowed, a deactivated subscription, a webhook that is gone, a lease taken over, and the limit per subscription. The fan-out tests run the consumer against a real topic, and the retention tests drop real partitions. One test runs the API and the Worker together, from the signed webhook to the subscriber's request. Polly's retries inside an attempt are off in tests on a fake clock, which would never let their delays pass.
 
+The rate limit tests set the connection's address per request, so they can play a client behind the proxy and one that only pretends to be: a forwarded address counts only from a known network. They hold a request in flight inside the secret lookup to fill the concurrency limit.
+
+`deploy/smoke.sh` runs the production stack on the local Docker, as described under [CI/CD](#cicd); it needs ports 80 and 443 free.
+
 ## CI/CD
 
 - **CI** (`.github/workflows/ci.yml`) runs on every pull request and push to `main`: Release build with warnings as errors, all tests including Testcontainers, and a smoke test that brings up the Compose stack, waits for `/health/ready` of the API and the Worker, sends a signed webhook and waits until its outbox row is published, then subscribes an endpoint whose host never resolves and waits for a failed attempt with a retry scheduled.
 - **AI review** (`.github/workflows/ai-review.yml`) runs on pull requests: Gemini reviews the diff against the invariants and conventions in `CLAUDE.md` and keeps one comment per pull request, updated on every push with which earlier problems were fixed. It is a second opinion, not a gate.
-- **Deployment** (*planned*): images go to GHCR tagged with the commit SHA. A tagged release or a manual run, after approval in the `production` environment, deploys that exact image to a VPS over SSH with Docker Compose behind Caddy, and rolls back automatically if the new version does not become ready.
+- **Deploy smoke** (`deploy-smoke` in `ci.yml`, every pull request): `deploy/smoke.sh` builds the images and deploys them with the production Compose file through `deploy/deploy.sh`, in the server's directory layout. It checks the stack from outside through Caddy: a signed webhook is accepted over HTTPS, health endpoints are not public, a flood from one address gets `429`. Then it deploys a release whose images never become ready and whose Caddy config answers `418` to everything, and checks that the previous release is back and serving with its own Caddy config. It runs the same on a laptop with Docker, and refuses to run where a `hookgate-prod` stack exists, since it ends by deleting that project's volumes.
+- **Images**: after every check passes on a push to `main`, the `publish` job builds the `api` and `worker` images of that commit again and pushes them to `ghcr.io/<owner>/hookgate-api` and `hookgate-worker`, tagged with the full commit SHA and nothing else: no `latest`, so a deploy always names the exact build it runs. It is the commit that the checks tested, not the image bytes: the base image `aspnet:10.0-noble-chiseled` is not pinned to a digest, so a rebuild can pick up a newer patch of it.
+- **Deployment** (`.github/workflows/deploy.yml`): on a `v*` tag or a manual run with a SHA, after approval in the GitHub Environment `production`. It checks that the commit is on `main` and that CI published both images for it, copies `deploy/` of that commit to `releases/<sha>/` on the server over SSH as the `deploy` user, and runs that release's `deploy.sh <sha>`. It never builds. One deploy runs at a time.
+
+### Deployment
+
+One VPS runs `deploy/compose.prod.yaml`: PostgreSQL, Kafka, the API, the Worker and Caddy. PostgreSQL allows 50 connections; the API's pool takes up to 30 and the Worker's up to 15, set in their connection strings. Only Caddy publishes ports, 80 and 443, with certificates from Let's Encrypt. It forwards `/webhooks/*` to the API and answers everything else with `404`; the admin API joins it at stage 4. PostgreSQL and Kafka have no published ports. The health ports of the API and the Worker listen on the server's loopback only, for `deploy.sh`. The Docker network has a fixed subnet, because the API believes `X-Forwarded-For` only from it. Logs rotate at 10 MB × 3 per container. Caddy's access log drops request and response headers, which carry signatures.
+
+On the server everything lives under `~/hookgate`: `.env` with the secrets, `releases/<sha>/` with `deploy/` of each release (the Compose file, `caddy/Caddyfile`, `deploy.sh`), and `state/current` with the SHA that last became ready. Caddy mounts the `caddy/` directory of its release, so a new release, or a rollback, recreates it with that release's config.
+
+`releases/<sha>/deploy.sh <sha>`:
+
+1. takes a lock, so two deploys can't overlap;
+2. pulls both images first, so a missing one leaves the running release untouched;
+3. starts the stack with the images and files of `<sha>` and waits up to 120 s for `/health/ready` of the API and the Worker, and for an unsigned webhook sent through Caddy to get the API's `401`. That check skips certificate validation: it tests the route, and on the first deploy the certificate may still be on its way;
+4. if all of that works, records the SHA in `state/current` and removes the images and release directories other than this one and the one before it. A failure to clean up is reported but doesn't fail the deploy;
+5. if not, prints the last log lines, starts the release from `state/current` again with its own files, and exits with an error, so the workflow fails.
+
+A rollback changes images, never the schema: migrations run when the API starts, and nothing reverts them. So every migration has to work with the release before it: add columns and tables first, and drop what the old code reads only one release later.
+
+Secrets live in `~/hookgate/.env` on the server, mode `600`, never in the repository; `deploy/.env.example` lists them. `POSTGRES_PASSWORD` is placed into connection strings as is, so it is letters and digits only. The SSH key and the server's host key live only in the secrets of the `production` environment. SSH runs with `StrictHostKeyChecking yes` and `BatchMode yes`: a host key that isn't in the secret fails the deploy instead of being accepted. The server needs Docker with the Compose plugin, `curl` and `flock`, a `deploy` user in the `docker` group without sudo, and a firewall that allows 22, 80 and 443.
+
+Before the first deploy (stage 3d):
+
+- create the `production` environment with a required reviewer and the secrets `DEPLOY_HOST`, `DEPLOY_SSH_KEY` and `DEPLOY_KNOWN_HOSTS`;
+- limit the environment's deployment branches and tags to `main` and `v*`. A manual run uses the workflow file of the branch it is started from, so the check that the commit is on `main` only holds if other branches can't reach the environment;
+- make both GHCR packages public, so the server pulls without registry credentials;
+- point the domain's DNS at the server with an A record only. The Docker network has no IPv6, so with an AAAA record Docker would hand IPv6 connections to Caddy from its gateway address, and every IPv6 client would share one bucket;
+- write `~/hookgate/.env`.
 
 ### Memory on the VPS
 
-*Planned*; the figures are estimates until the first deploy replaces them with measured ones. Everything runs on one machine, and the broker is the largest tenant of it: Kafka's default heap alone is 1 GB.
+The limits are set in `deploy/compose.prod.yaml`; the figures are estimates until the first deploy replaces them with measured ones. Everything runs on one machine, and the broker is the largest tenant of it: Kafka's default heap alone is 1 GB.
 
 | Container | Limit | Note |
 |---|---|---|
@@ -385,7 +432,7 @@ The delivery tests send to a real HTTPS server on loopback with a certificate ma
 | Redis (stage 5) | 96 MB | `maxmemory` 64 MB |
 | Caddy | 64 MB | |
 
-That is about 2 GB of limits, so the VPS has 4 GB: a 2 GB machine would leave nothing for the kernel, the page cache Kafka and PostgreSQL rely on, and image pulls during a deploy. Each container gets its limit in `deploy/compose.prod.yaml`, so a leak restarts one container instead of the kernel picking a victim. `grafana/otel-lgtm` (stage 6) needs roughly another 1 GB; whether it fits is measured before that stage.
+That is about 2 GB of limits, so the VPS has 4 GB: a 2 GB machine would leave nothing for the kernel, the page cache Kafka and PostgreSQL rely on, and image pulls during a deploy. Each container has its limit, so a leak restarts one container instead of the kernel picking a victim. `grafana/otel-lgtm` (stage 6) needs roughly another 1 GB; whether it fits is measured before that stage.
 
 Redpanda speaks the same protocol and is lighter without a JVM, and `Confluent.Kafka` would not notice the swap. Apache Kafka stays, because the project's claims are about Kafka and the difference at this size, a few hundred megabytes, costs less as RAM than as a second broker to explain.
 
@@ -401,7 +448,7 @@ Not measured yet. Stage 7 adds BenchmarkDotNet for the hot path (signature verif
 | 2 | Ingestion: per-provider endpoints, HMAC with two active secrets, timestamp window, dedup, webhook and outbox in one transaction, time-partitioned webhooks table | done |
 | 3a | Publishing: Worker host, Kafka in Compose, outbox publisher with `NOTIFY` wake-up, rows marked published only after the broker's acknowledgement, event envelope with trace context | done |
 | 3b | Delivery: subscriptions and fan-out consumer (offsets committed only after the delivery rows are stored), delivery executor working from PostgreSQL with a lease, an `HttpClient` from `IHttpClientFactory` with the standard resilience handler per subscriber host, signed outgoing requests, SSRF protection, scheduled retries with backoff, dead letters as a status, retention jobs | done |
-| 3c | Protection and deployment: in-process rate limit on ingestion, images in GHCR, `deploy/compose.prod.yaml` with per-container memory limits, Caddy, a deploy script with rollback and `deploy.yml`, all run against local Docker | next |
+| 3c | Protection and deployment: in-process rate limit on ingestion, images in GHCR, `deploy/compose.prod.yaml` with per-container memory limits, Caddy, a deploy script with rollback and `deploy.yml`, all run against local Docker | done |
 | 3d | First deploy to a VPS: server setup, measured memory in this README | waits for a VPS |
 | 4 | Admin API secured by Microsoft Entra ID (bearer tokens, app roles `admin` and `viewer`): tenants, providers, subscriptions, secret rotation, deliveries, replay | planned |
 | 5 | Redis: tenant config and secret cache with invalidation, deduplication pre-check (read before the transaction, written only after the commit), distributed rate limiting | planned |
