@@ -77,12 +77,12 @@ public sealed class WorkerTests(PostgresFixture postgres, KafkaFixture kafka)
     }
 
     [Fact]
-    public async Task A_fatal_producer_error_makes_the_worker_unready_and_stops_it()
+    public async Task A_fatal_producer_error_makes_the_worker_unready_and_stops_it_without_waiting_for_the_poll()
     {
         var connectionString = await postgres.CreateMigratedDatabaseAsync(TestContext.Current.CancellationToken);
         await using var worker = new HookGateWorkerFactory(connectionString, kafka.BootstrapServers)
         {
-            Settings = { ["Kafka:Topic"] = KafkaFixture.NewTopic(), ["Outbox:PollInterval"] = "00:00:01" },
+            Settings = { ["Kafka:Topic"] = KafkaFixture.NewTopic(), ["Outbox:PollInterval"] = "00:05:00" },
         };
         using var client = worker.CreateClient();
         await WaitUntilReadyAsync(client);

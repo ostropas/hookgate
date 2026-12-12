@@ -34,33 +34,45 @@ internal sealed class OutboxPublisherService(
                 return;
             }
 
+            // A fatal producer error ends the pass, the drain and the wait at once, so the Worker stops without
+            // claiming more rows it can't publish or idling until the next poll.
+            using var running = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, producerState.Failed);
             try
             {
                 if (!topicReady)
                 {
-                    await EnsureTopicAsync(stoppingToken);
+                    await EnsureTopicAsync(running.Token);
                     topicReady = true;
                 }
 
                 // Listen before reading, so an insert committed during the pass still wakes the next wait.
-                await listener.ListenAsync(stoppingToken);
+                await listener.ListenAsync(running.Token);
 
                 OutboxPass pass;
                 do
                 {
-                    pass = await publisher.PublishPendingAsync(stoppingToken);
+                    pass = await publisher.PublishPendingAsync(running.Token);
                 }
-                while (pass.MadeProgress && !stoppingToken.IsCancellationRequested);
+                while (pass.MadeProgress && !running.IsCancellationRequested);
 
                 failures = 0;
-                await listener.WaitAsync(options.Value.PollInterval, stoppingToken);
+                await listener.WaitAsync(options.Value.PollInterval, running.Token);
+            }
+            catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested && producerState.FatalError is not null)
+            {
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 failures++;
                 var delay = RetryDelay(failures);
                 logger.OutboxPassFailed(exception, delay);
-                await Task.Delay(delay, timeProvider, stoppingToken);
+                try
+                {
+                    await Task.Delay(delay, timeProvider, running.Token);
+                }
+                catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
+                {
+                }
             }
         }
     }
