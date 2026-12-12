@@ -73,8 +73,8 @@ services:
       ASPNETCORE_ENVIRONMENT: Production
       ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=hookgate;Username=hookgate;Password=hookgate"
       Kafka__BootstrapServers: "kafka:9092"
-    # Must exceed the Worker's shutdown timeout, Kafka:MessageTimeout (30 s) + 15 s, plus the producer's 5 s flush.
-    # Raise it together with Kafka:MessageTimeout.
+    # Must exceed the Worker's shutdown timeout, the longer of Kafka:MessageTimeout and Delivery:RequestTimeout
+    # (both 30 s) + 15 s, plus the producer's 5 s flush. Raise it together with either.
     stop_grace_period: 55s
     # The Worker exits after a fatal producer error and expects to be started again.
     restart: unless-stopped

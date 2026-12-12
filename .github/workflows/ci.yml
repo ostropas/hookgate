@@ -78,6 +78,30 @@ jobs:
           echo "The outbox row was not published within 30 seconds" >&2
           exit 1
 
+      - name: Attempt a delivery and schedule its retry
+        # The subscriber's host never resolves, so the first attempt fails and a retry is scheduled.
+        # Test-only subscription secret.
+        run: |
+          docker compose exec -T postgres psql -U hookgate -d hookgate -qc \
+            "WITH s AS (INSERT INTO subscriptions (tenant_id, provider, url, active, created_at) VALUES ('smoke', 'github', 'https://subscriber.invalid/hooks', true, now()) RETURNING id)
+             INSERT INTO subscription_secrets (subscription_id, secret, created_at) SELECT id, 'whsec_c21va2UtdGVzdC1zdWJzY3JpcHRpb24tc2VjcmV0', now() FROM s"
+          body='{"action":"closed"}'
+          signature=$(printf '%s' "$body" | openssl dgst -sha256 -hmac smoke-test-secret -hex | awk '{print $NF}')
+          status=$(curl --silent --output /dev/null --write-out '%{http_code}' http://localhost:8080/webhooks/github/smoke \
+            -H 'Content-Type: application/json' -H "X-GitHub-Delivery: $(uuidgen)" -H "X-Hub-Signature-256: sha256=$signature" -d "$body")
+          test "$status" = 202
+          # The webhook of the previous step may be fanned out after the subscription exists, so count at least one.
+          query="SELECT count(DISTINCT d.id) FROM deliveries d JOIN delivery_attempts a ON a.delivery_id = d.id AND a.event_received_at = d.event_received_at
+                 WHERE d.status = 'pending' AND d.attempts = 1 AND d.available_at > now() AND a.error IS NOT NULL"
+          for attempt in $(seq 1 60); do
+            attempted=$(docker compose exec -T postgres psql -U hookgate -d hookgate -tAc "$query")
+            if [ "$attempted" -ge 1 ]; then exit 0; fi
+            sleep 1
+          done
+          echo "No failed delivery attempt with a scheduled retry within 60 seconds" >&2
+          docker compose exec -T postgres psql -U hookgate -d hookgate -c "SELECT status, attempts, available_at, last_error FROM deliveries"
+          exit 1
+
       - name: Show logs
         if: failure()
         run: docker compose logs
