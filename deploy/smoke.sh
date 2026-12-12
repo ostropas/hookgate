@@ -80,10 +80,15 @@ status=$(webhook opened)
 [[ "$status" == 202 ]] || fail "a signed webhook answered $status, expected 202"
 
 echo "== A flood from one address is limited"
-counts=$(seq 600 | xargs -P 40 -I{} curl --insecure --silent --output /dev/null --write-out '%{http_code}\n' \
-  -X POST https://localhost/webhooks/github/smoke -d '{}' | sort | uniq -c)
+# One curl multiplexing over HTTP/2: a process and a TLS handshake per request is too slow on a CI runner to outrun
+# the default 200 burst plus 50 a second.
+for _ in $(seq 2000); do
+  printf 'url = "https://localhost/webhooks/github/smoke"\noutput = "/dev/null"\n'
+done > "$work/flood.curlrc"
+counts=$(curl --insecure --silent --parallel --parallel-max 100 --request POST --data '{}' --write-out '%{http_code}\n' \
+  --config "$work/flood.curlrc" | sort | uniq -c)
 echo "$counts"
-grep -q ' 429$' <<< "$counts" || fail "600 requests from one address got no 429"
+grep -q ' 429$' <<< "$counts" || fail "2000 requests from one address got no 429"
 
 echo "== A broken release is rolled back with the previous release's files"
 release "$broken"
