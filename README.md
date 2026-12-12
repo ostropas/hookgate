@@ -9,19 +9,45 @@ The point of the project is the hard parts of ingestion done properly: a success
 ## Architecture
 
 ```mermaid
-flowchart LR
-    P[Webhook providers] -->|signed POST| API[HookGate.Api]
-    O[Operator] -->|admin REST, Entra ID token| API
-    API <-->|cache, dedup pre-check, rate limits| R[(Redis)]
-    API -->|dedup key + webhook + outbox row, one transaction| PG[(PostgreSQL)]
-    PG -->|LISTEN/NOTIFY, SKIP LOCKED| W[HookGate.Worker]
-    W <-->|publish / consume| K[(Kafka)]
-    W -->|HTTP, resilience pipeline| S[Subscribers]
-    W -->|attempts, statuses, dead-letter| PG
-    K -.->|phase 2: Kafka engine| CH[(ClickHouse)]
+flowchart TB
+    subgraph ingest ["1 · Ingestion — HookGate.Api"]
+        direction LR
+        P[Webhook providers<br/>GitHub, Stripe] -->|signed POST| C[Caddy<br/>HTTPS]
+        C --> RL[Rate limit<br/>in flight, per client]
+        RL --> V[Verify<br/>timestamp window,<br/>HMAC over raw body]
+        V --> TX[One transaction:<br/>dedup key + webhook<br/>+ outbox row,<br/>then 202]
+        TX --> PG1[(PostgreSQL<br/>webhook_keys<br/>webhooks<br/>outbox)]
+    end
+
+    subgraph publish ["2 · Publishing — HookGate.Worker"]
+        direction LR
+        PUB[Outbox publisher<br/>NOTIFY wake-up, claim with<br/>SKIP LOCKED + lease;<br/>marks rows published<br/>only after the ack] -->|produce, acks=all| K[(Kafka<br/>topic webhooks)]
+    end
+
+    subgraph deliver ["3 · Delivery — HookGate.Worker"]
+        direction LR
+        FAN[Fan-out consumer<br/>one delivery per<br/>subscription] -->|then commit<br/>the offset| PG2[(PostgreSQL<br/>deliveries<br/>attempts)]
+        PG2 -->|claim due| EX[Delivery executor<br/>lease, Polly<br/>within an attempt]
+        EX -->|signed POST,<br/>public HTTPS only| S[Subscribers]
+        EX -.->|retry or dead| PG2
+    end
+
+    ingest ==>|outbox row| publish ==>|event| deliver
+
+    subgraph planned ["Planned"]
+        direction LR
+        ADM[Admin API<br/>Entra ID<br/>stage 4]
+        R[Redis<br/>cache, dedup pre-check<br/>stage 5]
+        OT[OpenTelemetry<br/>+ Grafana<br/>stage 6]
+    end
+
+    deliver ~~~ planned
+
+    classDef todo stroke-dasharray: 5 5,color:#777
+    class ADM,R,OT todo
 ```
 
-**Ingestion** (`HookGate.Api`): `POST /webhooks/{provider}/{tenant}` reads the raw body with a size limit, checks the signature headers and the timestamp window, resolves the tenant's secrets, verifies the HMAC, and writes the deduplication key, the webhook and an outbox row in one PostgreSQL transaction. A delivery id that is already stored makes the request a duplicate, and nothing is written again. Only after the commit does it answer `202`. The exact contract is in [Ingestion contract](#ingestion-contract).
+**Ingestion** (`HookGate.Api`): in production, Caddy terminates HTTPS and forwards only `/webhooks/*`. `POST /webhooks/{provider}/{tenant}` first passes the [rate limit](#rate-limiting), then reads the raw body with a size limit, checks the signature headers and the timestamp window, resolves the tenant's secrets, verifies the HMAC, and writes the deduplication key, the webhook and an outbox row in one PostgreSQL transaction. A delivery id that is already stored makes the request a duplicate, and nothing is written again. Only after the commit does it answer `202`. The exact contract is in [Ingestion contract](#ingestion-contract).
 
 **Publishing** (`HookGate.Worker`): the outbox publisher wakes on `NOTIFY` (with a slow poll as a safety net), claims due rows with `FOR UPDATE SKIP LOCKED` and a lease so several replicas can run side by side, produces them to Kafka outside any transaction and marks a row published only after the broker has acknowledged it. See [Where a crash may land](#where-a-crash-may-land) and [Published events](#published-events).
 
