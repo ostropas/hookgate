@@ -1,3 +1,4 @@
+using System.Data;
 using HookGate.Infrastructure.Persistence;
 using Microsoft.Extensions.Options;
 using Npgsql;
@@ -64,8 +65,19 @@ public sealed class RetentionJob(
         }
         finally
         {
-            await using var releaseLock = new NpgsqlCommand(Unlock, lockConnection);
-            await releaseLock.ExecuteNonQueryAsync(CancellationToken.None);
+            // A broken connection has released the lock with its session; trying to unlock it would only replace
+            // the error that broke it.
+            if (lockConnection.FullState == ConnectionState.Open)
+            {
+                try
+                {
+                    await using var releaseLock = new NpgsqlCommand(Unlock, lockConnection);
+                    await releaseLock.ExecuteNonQueryAsync(CancellationToken.None);
+                }
+                catch (NpgsqlException)
+                {
+                }
+            }
         }
     }
 

@@ -208,7 +208,8 @@ public sealed class DeliveryExecutor
             return await RecordAsync(delivery, DeliveryStatus.Dead, attempted: false, response: null, error: "The webhook is no longer stored.");
         }
 
-        if (!Uri.TryCreate(target.Url, UriKind.Absolute, out var url) || url.Scheme != Uri.UriSchemeHttps || url.UserInfo.Length > 0)
+        if (!Uri.TryCreate(target.Url, UriKind.Absolute, out var url) || url.Scheme != Uri.UriSchemeHttps || url.UserInfo.Length > 0
+            || url.Host.Length == 0)
         {
             return await RecordAsync(delivery, DeliveryStatus.Dead, attempted: false, response: null, error: "The subscription's URL is not an https URL.");
         }

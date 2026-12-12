@@ -60,7 +60,9 @@ public static class InfrastructureRegistration
                 return new SocketsHttpHandler
                 {
                     ConnectCallback = new SubscriberConnector(options.AllowPrivateNetworks).ConnectAsync,
-                    ConnectTimeout = options.AttemptTimeout,
+                    // Polly's per-try timeout ends the request first; this bounds the connection attempt, which
+                    // runs on in the pool after the request that started it has given up.
+                    ConnectTimeout = options.AttemptTimeout + TimeSpan.FromSeconds(5),
                     AllowAutoRedirect = false,
                     UseProxy = false,
                     AutomaticDecompression = DecompressionMethods.None,

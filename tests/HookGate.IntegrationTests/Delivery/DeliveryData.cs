@@ -11,13 +11,18 @@ internal static class DeliveryData
     public const string Secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
 
     public static async Task<Guid> AddSubscriptionAsync(
-        NpgsqlDataSource database, Uri url, string tenant = "acme", string provider = "github", bool active = true, params string[] secrets)
+        NpgsqlDataSource database, Uri url, string tenant = "acme", string provider = "github", bool active = true, params string[] secrets) =>
+        await AddSubscriptionAsync(database, url.ToString(), tenant, provider, active, secrets);
+
+    // As stored, without the normalisation or the checks of Uri: the executor reads the column as text.
+    public static async Task<Guid> AddSubscriptionAsync(
+        NpgsqlDataSource database, string url, string tenant = "acme", string provider = "github", bool active = true, params string[] secrets)
     {
         await using var insert = database.CreateCommand(
             "INSERT INTO subscriptions (tenant_id, provider, url, active, created_at) VALUES ($1, $2, $3, $4, now()) RETURNING id");
         insert.Parameters.Add(new NpgsqlParameter<string> { TypedValue = tenant });
         insert.Parameters.Add(new NpgsqlParameter<string> { TypedValue = provider });
-        insert.Parameters.Add(new NpgsqlParameter<string> { TypedValue = url.ToString() });
+        insert.Parameters.Add(new NpgsqlParameter<string> { TypedValue = url });
         insert.Parameters.Add(new NpgsqlParameter<bool> { TypedValue = active });
         var id = (Guid)(await insert.ExecuteScalarAsync())!;
 

@@ -30,20 +30,22 @@ internal sealed class SubscriberClient(IHttpClientFactory httpClientFactory, Tim
             using var response = await httpClientFactory.CreateClient(Name).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None);
             return new SubscriberResponse((int)response.StatusCode, null, Stopwatch.GetElapsedTime(started));
         }
-        catch (Exception exception) when (Describe(exception) is { } error)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            return new SubscriberResponse(null, error, Stopwatch.GetElapsedTime(started));
+            // Every failure becomes a recorded attempt; one that escaped would repeat at each lease expiry, uncounted.
+            return new SubscriberResponse(null, Describe(exception), Stopwatch.GetElapsedTime(started));
         }
     }
 
     public static bool IsRefused(Exception? exception) =>
         exception is SubscriberAddressRefusedException or HttpRequestException { InnerException: SubscriberAddressRefusedException };
 
-    private static string? Describe(Exception exception) => exception switch
+    // Sent without a cancellation token, so a cancellation can only be a timeout.
+    private static string Describe(Exception exception) => exception switch
     {
         _ when IsRefused(exception) => "The subscriber's address is not public.",
         BrokenCircuitException => "The circuit for the subscriber's host is open.",
-        TimeoutRejectedException => "The subscriber did not answer in time.",
+        TimeoutRejectedException or TimeoutException or OperationCanceledException => "The subscriber did not answer in time.",
         HttpRequestException http => http.HttpRequestError switch
         {
             HttpRequestError.NameResolutionError => "The subscriber's host name could not be resolved.",
@@ -51,6 +53,6 @@ internal sealed class SubscriberClient(IHttpClientFactory httpClientFactory, Tim
             HttpRequestError.SecureConnectionError => "The TLS handshake with the subscriber failed.",
             _ => "The request to the subscriber failed.",
         },
-        _ => null,
+        _ => "The request to the subscriber failed.",
     };
 }

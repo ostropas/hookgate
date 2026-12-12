@@ -219,6 +219,20 @@ public sealed class DeliveryExecutorTests(PostgresFixture postgres) : IAsyncLife
         Assert.Empty(_subscriber.Received);
     }
 
+    [Theory]
+    [InlineData("https:///hooks")]
+    [InlineData("https://user:password@example.com/hooks")]
+    public async Task A_delivery_to_a_url_without_a_usable_https_host_is_dead_without_a_request(string url)
+    {
+        await DeliveryData.AddSubscriptionAsync(_database, url);
+        await DeliveryData.StoreAndFanOutAsync(_database, _clock);
+        await using var services = Services();
+        var executor = services.GetRequiredService<DeliveryExecutor>();
+
+        Assert.Equal([DeliveryOutcome.Dead], await executor.DeliverAsync(await executor.ClaimAsync(10, TestContext.Current.CancellationToken)));
+        Assert.Equal("The subscription's URL is not an https URL.", Assert.Single(await DeliveryData.DeliveriesAsync(_database)).LastError);
+    }
+
     [Fact]
     public async Task A_leased_delivery_is_taken_over_once_the_lease_runs_out_and_the_late_outcome_is_ignored()
     {
