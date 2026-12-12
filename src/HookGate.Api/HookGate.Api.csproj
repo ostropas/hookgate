@@ -11,12 +11,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../HookGate.Hosting/HookGate.Hosting.csproj" />
     <ProjectReference Include="../HookGate.Infrastructure/HookGate.Infrastructure.csproj" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Include="AspNetCore.HealthChecks.NpgSql" />
-    <PackageReference Include="Npgsql" />
   </ItemGroup>
 
 </Project>

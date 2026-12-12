@@ -56,18 +56,18 @@ internal sealed class IngestionHarness : IAsyncDisposable
     }
 
     public Task<long> CountKeysAsync(string? tenant = null) =>
-        CountAsync("SELECT count(*) FROM delivery_keys WHERE tenant_id = $1", tenant ?? Tenant);
+        CountAsync("SELECT count(*) FROM webhook_keys WHERE tenant_id = $1", tenant ?? Tenant);
 
-    public Task<long> CountDeliveriesAsync(string? tenant = null) =>
-        CountAsync("SELECT count(*) FROM deliveries WHERE tenant_id = $1", tenant ?? Tenant);
+    public Task<long> CountWebhooksAsync(string? tenant = null) =>
+        CountAsync("SELECT count(*) FROM webhooks WHERE tenant_id = $1", tenant ?? Tenant);
 
     public Task<long> CountOutboxAsync(string? tenant = null) =>
         CountAsync(
             """
             SELECT count(*)
             FROM outbox
-            JOIN deliveries ON deliveries.id = outbox.event_id AND deliveries.received_at = outbox.event_received_at
-            WHERE deliveries.tenant_id = $1
+            JOIN webhooks ON webhooks.id = outbox.event_id AND webhooks.received_at = outbox.event_received_at
+            WHERE webhooks.tenant_id = $1
             """,
             tenant ?? Tenant);
 

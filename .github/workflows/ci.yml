@@ -54,7 +54,29 @@ jobs:
       - name: Check readiness
         # The API applies migrations before it listens, and "up --wait" only waits for the container to run:
         # the first attempts can be reset by the port proxy, which curl retries only with --retry-all-errors.
-        run: curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-all-errors --retry-delay 2 http://localhost:8080/health/ready
+        run: |
+          for port in 8080 8081; do
+            curl --fail --silent --show-error --retry 10 --retry-connrefused --retry-all-errors --retry-delay 2 "http://localhost:$port/health/ready"
+            echo
+          done
+
+      - name: Publish a webhook end to end
+        # Test-only secret, inserted straight into the database until the admin API exists.
+        run: |
+          docker compose exec -T postgres psql -U hookgate -d hookgate -qc \
+            "INSERT INTO tenant_secrets (tenant_id, provider, secret, created_at) VALUES ('smoke', 'github', 'smoke-test-secret', now())"
+          body='{"action":"opened"}'
+          signature=$(printf '%s' "$body" | openssl dgst -sha256 -hmac smoke-test-secret -hex | awk '{print $NF}')
+          status=$(curl --silent --output /dev/null --write-out '%{http_code}' http://localhost:8080/webhooks/github/smoke \
+            -H 'Content-Type: application/json' -H "X-GitHub-Delivery: $(uuidgen)" -H "X-Hub-Signature-256: sha256=$signature" -d "$body")
+          test "$status" = 202
+          for attempt in $(seq 1 30); do
+            published=$(docker compose exec -T postgres psql -U hookgate -d hookgate -tAc "SELECT count(*) FROM outbox WHERE published_at IS NOT NULL")
+            if [ "$published" = 1 ]; then exit 0; fi
+            sleep 1
+          done
+          echo "The outbox row was not published within 30 seconds" >&2
+          exit 1
 
       - name: Show logs
         if: failure()

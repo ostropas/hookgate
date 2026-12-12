@@ -9,10 +9,10 @@ internal static partial class Log
     [LoggerMessage(EventId = 1001, Level = LogLevel.Information, Message = "Database migrations applied")]
     public static partial void DatabaseMigrated(this ILogger logger);
 
-    [LoggerMessage(EventId = 1002, Level = LogLevel.Information, Message = "Created deliveries partition {Partition}")]
-    public static partial void DeliveryPartitionCreated(this ILogger logger, string partition);
+    [LoggerMessage(EventId = 1002, Level = LogLevel.Information, Message = "Created webhooks partition {Partition}")]
+    public static partial void WebhookPartitionCreated(this ILogger logger, string partition);
 
     [LoggerMessage(EventId = 1003, Level = LogLevel.Warning,
-        Message = "Could not create deliveries partitions; new rows go to the default partition until the next attempt")]
-    public static partial void DeliveryPartitionsFailed(this ILogger logger, Exception exception);
+        Message = "Could not create webhooks partitions; new rows go to the default partition until the next attempt")]
+    public static partial void WebhookPartitionsFailed(this ILogger logger, Exception exception);
 }

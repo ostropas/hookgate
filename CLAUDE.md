@@ -7,9 +7,9 @@ ASP.NET Core (.NET 10) webhook ingestion gateway. It accepts signed webhooks fro
 ## Commands
 
 - Build: `dotnet build` (solution `HookGate.slnx`; warnings are errors).
-- Test: `dotnet test`. Tests run on Microsoft.Testing.Platform (set in `global.json`). Integration tests start PostgreSQL (and later Kafka and Redis) in Testcontainers, so Docker must be running. Unit tests only: `dotnet test --project tests/HookGate.UnitTests`. Add or update a test with every behaviour change.
-- Run against local infrastructure: `docker compose up -d postgres`, then `dotnet run --project src/HookGate.Api` (Development, `http://localhost:8080`).
-- Full stack: `docker compose up -d --build --wait`, then `curl localhost:8080/health/ready`.
+- Test: `dotnet test`. Tests run on Microsoft.Testing.Platform (set in `global.json`). Integration tests start PostgreSQL and Kafka (and later Redis) in Testcontainers, so Docker must be running. Unit tests only: `dotnet test --project tests/HookGate.UnitTests`. Add or update a test with every behaviour change.
+- Run against local infrastructure: `docker compose up -d --wait postgres kafka`, then `dotnet run --project src/HookGate.Api` (Development, `http://localhost:8080`) and `dotnet run --project src/HookGate.Worker` (health on `http://localhost:8081`, Kafka at `localhost:9094`).
+- Full stack: `docker compose up -d --build --wait`, then `curl localhost:8080/health/ready` and `curl localhost:8081/health/ready`.
 - New migration: `dotnet tool restore`, then `dotnet ef migrations add <Name> --project src/HookGate.Infrastructure --startup-project src/HookGate.Infrastructure --output-dir Persistence/Migrations`. `Database:MigrateOnStartup` applies migrations when the API starts; it is on in Development and in `compose.yaml`.
 
 Configuration comes from `appsettings*.json`, environment variables (`ConnectionStrings__Postgres`, `Ingestion__SignatureTolerance`, …) and, in Development, `dotnet user-secrets`. Every options class is validated at startup; a bad value stops the process instead of failing the first request.
@@ -20,26 +20,27 @@ Configuration comes from `appsettings*.json`, environment variables (`Connection
 |---|---|---|
 | `src/HookGate.Api` | HTTP host: ingestion endpoints, admin API (Entra ID bearer tokens), health checks | exists |
 | `src/HookGate.Core` | No ASP.NET or infrastructure dependencies: models, HMAC verification, timestamp window, provider definitions, interfaces | exists |
-| `src/HookGate.Infrastructure` | EF Core `DbContext` and migrations, hot-path SQL, outbox, Kafka producer, Redis | exists; Kafka and Redis at stage 3–5 |
-| `src/HookGate.Worker` | Outbox publisher and delivery dispatcher | stage 3 |
+| `src/HookGate.Hosting` | Shared by both hosts: `DatabaseOptions`, the `NpgsqlDataSource`, health endpoints | exists |
+| `src/HookGate.Infrastructure` | EF Core `DbContext` and migrations, hot-path SQL, outbox publisher, Kafka producer and topic, Redis | exists; Kafka consumer at 3b, Redis at 5 |
+| `src/HookGate.Worker` | Outbox publisher service; fan-out consumer and delivery executor | publisher exists; the rest at 3b |
 | `tests/HookGate.UnitTests` | xUnit v3, no I/O | exists |
-| `tests/HookGate.IntegrationTests` | `WebApplicationFactory` plus Testcontainers; one container per assembly via `AssemblyFixture` | exists |
+| `tests/HookGate.IntegrationTests` | `WebApplicationFactory` plus Testcontainers; one container per assembly via `AssemblyFixture`. The Worker is referenced with the alias `worker` (both hosts have a top-level `Program`) | exists |
 | `bench/HookGate.Benchmarks` | BenchmarkDotNet for the hot path | stage 7 |
 | `load/k6` | k6 scenarios, run with `docker run grafana/k6` | stage 7 |
-| `deploy/` | `compose.prod.yaml` and `Caddyfile` for the VPS; Helm chart and Argo CD application at stage 9 | stage 3 |
+| `deploy/` | `compose.prod.yaml` and `Caddyfile` for the VPS; Helm chart and Argo CD application at stage 9 | stage 3c |
 | `.github/workflows` | `ci.yml`, `ai-review.yml`, `deploy.yml` | stage 1–3 |
 
-Dependencies point inwards: `Api` and `Worker` → `Infrastructure` → `Core`. `Core` never references ASP.NET Core, EF Core, Npgsql, Kafka or Redis.
+Dependencies point inwards: `Api` and `Worker` → `Hosting` and `Infrastructure` → `Core`. `Core` never references ASP.NET Core, EF Core, Npgsql, Kafka or Redis.
 
-Ingestion path: `POST /webhooks/{provider}/{tenant}` → read raw body (size-limited) → resolve tenant secrets → verify timestamp window and HMAC → one transaction: insert dedup key (no row inserted means a duplicate) + insert webhook + insert outbox row → `202`. Publish path (Worker): `LISTEN` wake-up or poll → `SELECT … FOR UPDATE SKIP LOCKED` → produce to Kafka → wait for the broker's acknowledgement → mark outbox row published. Fan-out path (Worker): consume → insert one delivery per active subscription, due immediately (`ON CONFLICT DO NOTHING`) → commit the Kafka offset. Delivery path (Worker): `LISTEN` wake-up or poll → claim due deliveries with `FOR UPDATE SKIP LOCKED` and a lease → signed POST to the subscriber through the resilience pipeline → record attempt and release the lease → delivered, a retry scheduled with backoff, or dead-letter.
+Ingestion path: `POST /webhooks/{provider}/{tenant}` → read raw body (size-limited) → resolve tenant secrets → verify timestamp window and HMAC → one transaction: insert dedup key (no row inserted means a duplicate) + insert webhook + insert outbox row → `202`. Publish path (Worker): `LISTEN` wake-up or poll → claim due rows with `FOR UPDATE SKIP LOCKED` and a lease in one statement → produce to Kafka outside any transaction → wait for the broker's acknowledgement → mark rows published, or schedule a retry or park them, only where the lease is still this publisher's. Fan-out path (Worker): consume → insert one delivery per active subscription, due immediately (`ON CONFLICT DO NOTHING`) → commit the Kafka offset. Delivery path (Worker): `LISTEN` wake-up or poll → claim due deliveries with `FOR UPDATE SKIP LOCKED` and a lease → signed POST to the subscriber through the resilience pipeline → record attempt and release the lease → delivered, a retry scheduled with backoff, or dead-letter.
 
 ## Invariants
 
 - **Verify before anything else.** The signature is computed over the raw body bytes exactly as received, before any JSON parsing, and compared with `CryptographicOperations.FixedTimeEquals`. A failed check returns the same `401` whatever the cause (unknown tenant, bad signature, stale timestamp), so responses don't leak which part was wrong.
 - **Up to two active secrets per tenant and provider.** During rotation a signature is accepted if it matches either one.
 - **No success response before commit.** The deduplication key, the webhook row and its outbox row are written in one PostgreSQL transaction; the request returns `2xx` only after that commit. Kafka is never on the request path.
-- **The unique index `(tenant_id, provider, delivery_id)` is the source of truth for deduplication.** It lives on its own key table that is not partitioned: a unique index on the time-partitioned deliveries table would have to include the partition key. The key is inserted with `ON CONFLICT DO NOTHING`, never checked first and inserted after. Redis is only a fast pre-check: the request reads the key before the transaction and writes it only after the commit, with an expiry shorter than the retention of the keys in PostgreSQL. Never `SET NX` before the transaction: if it then fails, the provider's retry is taken for a duplicate and the webhook is lost. If Redis is down or misses, the index decides; a duplicate is answered with `200` and not stored again.
-- **Progress is recorded after the work is durable.** The publisher marks an outbox row published only after the broker has acknowledged the message (`acks=all`, idempotent producer). The fan-out consumer commits a Kafka offset only after the delivery rows for that event are committed in PostgreSQL; offset auto-commit stays off. The other order loses events on a crash; this order only repeats them.
+- **The unique index `(tenant_id, provider, delivery_id)` is the source of truth for deduplication.** It lives on its own key table, `webhook_keys`, that is not partitioned: a unique index on the time-partitioned `webhooks` table would have to include the partition key. The key is inserted with `ON CONFLICT DO NOTHING`, never checked first and inserted after. Redis is only a fast pre-check: the request reads the key before the transaction and writes it only after the commit, with an expiry shorter than the retention of the keys in PostgreSQL. Never `SET NX` before the transaction: if it then fails, the provider's retry is taken for a duplicate and the webhook is lost. If Redis is down or misses, the index decides; a duplicate is answered with `200` and not stored again.
+- **Progress is recorded after the work is durable.** The publisher marks an outbox row published only after the broker has acknowledged the message (`acks=all`, idempotent producer), and never holds a transaction open while it waits. The fan-out consumer commits a Kafka offset only after the delivery rows for that event are committed in PostgreSQL; offset auto-commit stays off. The other order loses events on a crash; this order only repeats them.
 - **Every delivery attempt runs from PostgreSQL.** The Kafka consumer only fans out; it never calls a subscriber. One executor makes first attempts and retries alike from the delivery rows. It claims a row with a lease in a short transaction, sends the request outside any transaction, and writes the outcome only if the lease is still its own. The lease is longer than the total timeout of one attempt.
 - **At-least-once, not exactly-once.** The outbox may publish a row twice and the dispatcher may deliver an event twice. Every event carries a stable id; consumers and our own handlers must be idempotent on it.
 - **Two retry layers, never more.** Polly (the standard resilience handler) retries within one delivery attempt, for seconds, and its total timeout stays well below the lease an executor holds on a delivery. Retries with backoff over minutes to hours and the dead-letter queue live in PostgreSQL, so they survive Worker restarts. Don't add retries anywhere else on the delivery path.
@@ -82,7 +83,7 @@ Never commit `.env` files, user secrets, real provider secrets or JWT signing ke
 
 ## Git
 
-- Stage 1 lands on `main`. Each later stage gets its own branch (`stage/2-ingestion`, `stage/3-delivery`, …) and is merged into `main` through a pull request when `dotnet test` and CI pass.
+- Stage 1 lands on `main`. Each later stage gets its own branch (`stage/2-ingestion`, …) and is merged into `main` through a pull request when `dotnet test` and CI pass. A stage too large for one review is split into parts with a branch and pull request each: `stage/3a-publish`, `stage/3b-delivery`, `stage/3c-deploy`.
 - After an implementation, refactor or multi-file fix, run the `code-review` agent (`.claude/agents/code-review.md`) before committing; `/code-review` runs the same review. For changes to signature checks, secrets, authentication, the outbox transaction or deduplication, run it once more with `model: sonnet` and list first the findings both runs raised. Review output is a proposal: show it to the user and apply nothing unasked.
 - Commit in small, meaningful steps. Subjects are one imperative sentence without a prefix, for example "Verify HMAC signatures over the raw request body".
 
@@ -90,7 +91,7 @@ Never commit `.env` files, user secrets, real provider secrets or JWT signing ke
 
 Pipelines run on GitHub Actions; the system runs on one rented VPS.
 
-- `ci.yml`, on pull requests and pushes to `main`: build, unit and integration tests (Testcontainers on GitHub-hosted runners), compose smoke test. From stage 3 a push to `main` also publishes the `api` and `worker` images to GHCR, tagged with the commit SHA.
+- `ci.yml`, on pull requests and pushes to `main`: build, unit and integration tests (Testcontainers on GitHub-hosted runners), compose smoke test. From stage 3c a push to `main` also publishes the `api` and `worker` images to GHCR, tagged with the commit SHA.
 - `ai-review.yml`, on pull requests: one AI review comment, updated per push; non-blocking unless `AI_REVIEW_BLOCKING` is set. Needs the `GEMINI_API_KEY` secret.
 - `deploy.yml`, on a `v*` tag or a manual run, through the GitHub Environment `production` with required approval. Over SSH the VPS pulls the images for that SHA, runs `docker compose -f deploy/compose.prod.yaml up -d --wait`, and rolls back to the previous SHA if `/health/ready` does not become healthy. CD never builds; it only deploys an image that CI has tested.
 - VPS: Docker Compose behind Caddy with automatic HTTPS. Only ports 22, 80 and 443 are open; PostgreSQL, Kafka, Redis and Grafana are never exposed publicly. A dedicated `deploy` user without sudo; its SSH key lives only in the `production` environment secrets. Application secrets live in a `.env` on the server with mode `600`, never in the repository.
@@ -105,8 +106,11 @@ Stages in the agreed order. Update the status when a stage is merged.
 | Stage | Scope | Status |
 |---|---|---|
 | 1 | Solution, Minimal API, validated options, logging, health checks, Compose, CI | done |
-| 2 | Ingestion: per-provider endpoints, HMAC with two active secrets, timestamp window, dedup, webhook and outbox in one transaction, time-partitioned deliveries table | done |
-| 3 | Publishing and delivery: outbox publisher → Kafka → fan-out consumer → delivery executor working from PostgreSQL; rows marked published only after the broker's acknowledgement, offsets committed only after the delivery rows are stored, attempts claimed with a lease; subscriptions and fan-out; typed `HttpClient` with the standard resilience handler, signed outgoing requests, SSRF protection; scheduled retries with backoff in PostgreSQL, dead-letter, statuses; in-process rate limit on ingestion (`429`); images in GHCR; first deploy to the VPS with per-container memory limits | next |
+| 2 | Ingestion: per-provider endpoints, HMAC with two active secrets, timestamp window, dedup, webhook and outbox in one transaction, time-partitioned webhooks table | done |
+| 3a | Publishing: Worker host, Kafka in Compose, outbox publisher with `NOTIFY` wake-up, rows marked published only after the broker's acknowledgement, event envelope with trace context | done |
+| 3b | Delivery: subscriptions and fan-out consumer (offsets committed only after the delivery rows are stored), delivery executor working from PostgreSQL with a lease, typed `HttpClient` with the standard resilience handler per subscriber host, signed outgoing requests, SSRF protection, scheduled retries with backoff, dead letters as a status on the delivery row, retention jobs | next |
+| 3c | Protection and deployment: in-process rate limit on ingestion (`429`), images in GHCR, `deploy/compose.prod.yaml` with per-container memory limits, Caddy, deploy script with rollback and `deploy.yml`, all verified against local Docker | planned |
+| 3d | First deploy to the VPS and measured memory in the README | waits for a VPS |
 | 4 | Admin API secured by Microsoft Entra ID (bearer tokens, app roles `admin` and `viewer`): tenants, providers, subscriptions, secret rotation, deliveries, replay | planned |
 | 5 | Redis: tenant config and secret cache with invalidation from the admin API, deduplication pre-check (read before the transaction, written only after the commit), distributed rate limiting | planned |
 | 6 | Observability: OpenTelemetry traces across Kafka, metrics, `grafana/otel-lgtm` | planned |

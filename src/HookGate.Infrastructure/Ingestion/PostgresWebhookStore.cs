@@ -1,4 +1,5 @@
 using HookGate.Core.Ingestion;
+using HookGate.Infrastructure.Messaging;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -8,21 +9,22 @@ internal sealed class PostgresWebhookStore(NpgsqlDataSource dataSource) : IWebho
 {
     private const string InsertKey =
         """
-        INSERT INTO delivery_keys (tenant_id, provider, delivery_id, received_at)
+        INSERT INTO webhook_keys (tenant_id, provider, delivery_id, received_at)
         VALUES ($1, $2, $3, $4)
         ON CONFLICT DO NOTHING
         """;
 
-    private const string InsertDelivery =
+    // The outbox row records the size of the body as jsonb prints it, which is what the publisher loads and sends.
+    private const string InsertWebhookAndOutbox =
         """
-        INSERT INTO deliveries (id, received_at, tenant_id, provider, delivery_id, body)
-        VALUES ($1, $2, $3, $4, $5, $6)
-        """;
-
-    private const string InsertOutbox =
-        """
-        INSERT INTO outbox (event_id, event_received_at, created_at)
-        VALUES ($1, $2, $2)
+        WITH stored AS (
+            INSERT INTO webhooks (id, received_at, tenant_id, provider, delivery_id, body)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            RETURNING id, received_at, octet_length(body::text) AS body_bytes
+        )
+        INSERT INTO outbox (event_id, event_received_at, created_at, available_at, body_bytes, traceparent)
+        SELECT id, received_at, received_at, received_at, body_bytes, $7 FROM stored
+        RETURNING body_bytes
         """;
 
     public async Task<StoreOutcome> StoreAsync(IncomingWebhook webhook, CancellationToken cancellationToken)
@@ -47,39 +49,29 @@ internal sealed class PostgresWebhookStore(NpgsqlDataSource dataSource) : IWebho
             }
         }
 
-        await using var batch = new NpgsqlBatch(connection, transaction)
-        {
-            BatchCommands =
-            {
-                new NpgsqlBatchCommand(InsertDelivery)
-                {
-                    Parameters =
-                    {
-                        new NpgsqlParameter<Guid> { TypedValue = webhook.EventId },
-                        new NpgsqlParameter<DateTimeOffset> { TypedValue = webhook.ReceivedAt },
-                        new NpgsqlParameter<string> { TypedValue = webhook.TenantId },
-                        new NpgsqlParameter<string> { TypedValue = webhook.Provider },
-                        new NpgsqlParameter<string> { TypedValue = webhook.DeliveryId },
-                        new NpgsqlParameter<ReadOnlyMemory<byte>> { TypedValue = webhook.Body, NpgsqlDbType = NpgsqlDbType.Jsonb },
-                    },
-                },
-                new NpgsqlBatchCommand(InsertOutbox)
-                {
-                    Parameters =
-                    {
-                        new NpgsqlParameter<Guid> { TypedValue = webhook.EventId },
-                        new NpgsqlParameter<DateTimeOffset> { TypedValue = webhook.ReceivedAt },
-                    },
-                },
-            },
-        };
+        await using var insert = new NpgsqlCommand(InsertWebhookAndOutbox, connection, transaction);
+        insert.Parameters.Add(new NpgsqlParameter<Guid> { TypedValue = webhook.EventId });
+        insert.Parameters.Add(new NpgsqlParameter<DateTimeOffset> { TypedValue = webhook.ReceivedAt });
+        insert.Parameters.Add(new NpgsqlParameter<string> { TypedValue = webhook.TenantId });
+        insert.Parameters.Add(new NpgsqlParameter<string> { TypedValue = webhook.Provider });
+        insert.Parameters.Add(new NpgsqlParameter<string> { TypedValue = webhook.DeliveryId });
+        insert.Parameters.Add(new NpgsqlParameter<ReadOnlyMemory<byte>> { TypedValue = webhook.Body, NpgsqlDbType = NpgsqlDbType.Jsonb });
+        insert.Parameters.Add(new NpgsqlParameter { Value = (object?)webhook.TraceParent ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Varchar });
 
+        int storedBytes;
         try
         {
-            await batch.ExecuteNonQueryAsync(cancellationToken);
+            storedBytes = (int)(await insert.ExecuteScalarAsync(cancellationToken))!;
         }
         catch (PostgresException exception) when (IsUnstorableJson(exception))
         {
+            return StoreOutcome.BodyRejected;
+        }
+
+        // A body that prints larger than an event may carry would be accepted and then never published.
+        if (storedBytes > KafkaClients.MaxBodyBytes)
+        {
+            await transaction.RollbackAsync(cancellationToken);
             return StoreOutcome.BodyRejected;
         }
 

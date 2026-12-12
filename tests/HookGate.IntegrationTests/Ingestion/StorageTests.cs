@@ -26,11 +26,11 @@ public sealed class StorageTests(PostgresFixture postgres) : IAsyncDisposable
 
         await using var command = postgres.DataSource.CreateCommand(
             """
-            SELECT deliveries.provider, deliveries.delivery_id, deliveries.received_at, deliveries.body ->> 'action',
-                   uuid_extract_version(deliveries.id), outbox.created_at, outbox.published_at
-            FROM deliveries
-            JOIN outbox ON outbox.event_id = deliveries.id AND outbox.event_received_at = deliveries.received_at
-            WHERE deliveries.tenant_id = $1
+            SELECT webhooks.provider, webhooks.delivery_id, webhooks.received_at, webhooks.body ->> 'action',
+                   uuid_extract_version(webhooks.id), outbox.created_at, outbox.published_at
+            FROM webhooks
+            JOIN outbox ON outbox.event_id = webhooks.id AND outbox.event_received_at = webhooks.received_at
+            WHERE webhooks.tenant_id = $1
             """);
         command.Parameters.Add(new NpgsqlParameter { Value = _harness.Tenant });
         await using var reader = await command.ExecuteReaderAsync(TestContext.Current.CancellationToken);
@@ -47,6 +47,29 @@ public sealed class StorageTests(PostgresFixture postgres) : IAsyncDisposable
     }
 
     [Fact]
+    public async Task The_outbox_row_keeps_the_trace_of_the_request_that_delivered_the_webhook()
+    {
+        const string TraceId = "0af7651916cd43dd8448eb211c80319c";
+        await _harness.AddSecretAsync("github", IngestionHarness.Secret);
+        using var request = SignedRequest.GitHub(_harness.Tenant, IngestionHarness.Secret, IngestionHarness.NewDeliveryId(), Body);
+        request.Headers.Add("traceparent", $"00-{TraceId}-b7ad6b7169203331-01");
+
+        using var response = await _harness.Client.SendAsync(request, TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        await using var command = postgres.DataSource.CreateCommand(
+            """
+            SELECT outbox.traceparent
+            FROM outbox
+            JOIN webhooks ON webhooks.id = outbox.event_id AND webhooks.received_at = outbox.event_received_at
+            WHERE webhooks.tenant_id = $1
+            """);
+        command.Parameters.Add(new NpgsqlParameter { Value = _harness.Tenant });
+        var traceParent = (string?)await command.ExecuteScalarAsync(TestContext.Current.CancellationToken);
+        Assert.StartsWith($"00-{TraceId}-", traceParent, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task A_signature_over_the_bytes_as_sent_is_accepted_however_the_json_is_written()
     {
         // Spacing, escapes, a non-ASCII character and a number's notation: what parsing and writing the body again would change.
@@ -55,7 +78,7 @@ public sealed class StorageTests(PostgresFixture postgres) : IAsyncDisposable
 
         using var response = await SendGitHubAsync(IngestionHarness.NewDeliveryId(), AsSent);
 
-        await using var command = postgres.DataSource.CreateCommand("SELECT body ->> 'a' FROM deliveries WHERE tenant_id = $1");
+        await using var command = postgres.DataSource.CreateCommand("SELECT body ->> 'a' FROM webhooks WHERE tenant_id = $1");
         command.Parameters.Add(new NpgsqlParameter { Value = _harness.Tenant });
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
@@ -70,7 +93,7 @@ public sealed class StorageTests(PostgresFixture postgres) : IAsyncDisposable
 
         using var response = await SendGitHubAsync(IngestionHarness.NewDeliveryId(), $$"""{"pad":"{{new string('x', PadLength)}}"}""");
 
-        await using var command = postgres.DataSource.CreateCommand("SELECT length(body ->> 'pad') FROM deliveries WHERE tenant_id = $1");
+        await using var command = postgres.DataSource.CreateCommand("SELECT length(body ->> 'pad') FROM webhooks WHERE tenant_id = $1");
         command.Parameters.Add(new NpgsqlParameter { Value = _harness.Tenant });
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
@@ -91,7 +114,7 @@ public sealed class StorageTests(PostgresFixture postgres) : IAsyncDisposable
         Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
         Assert.Equal(HttpStatusCode.OK, retryWithAnotherBody.StatusCode);
         Assert.Equal(1, await _harness.CountKeysAsync());
-        Assert.Equal(1, await _harness.CountDeliveriesAsync());
+        Assert.Equal(1, await _harness.CountWebhooksAsync());
         Assert.Equal(1, await _harness.CountOutboxAsync());
     }
 
@@ -112,7 +135,7 @@ public sealed class StorageTests(PostgresFixture postgres) : IAsyncDisposable
         Assert.Single(statuses, HttpStatusCode.Accepted);
         Assert.Equal(Copies - 1, statuses.Count(status => status == HttpStatusCode.OK));
         Assert.Equal(1, await _harness.CountKeysAsync());
-        Assert.Equal(1, await _harness.CountDeliveriesAsync());
+        Assert.Equal(1, await _harness.CountWebhooksAsync());
         Assert.Equal(1, await _harness.CountOutboxAsync());
     }
 
@@ -134,8 +157,8 @@ public sealed class StorageTests(PostgresFixture postgres) : IAsyncDisposable
         Assert.Equal(HttpStatusCode.Accepted, github.StatusCode);
         Assert.Equal(HttpStatusCode.Accepted, forOtherTenant.StatusCode);
         Assert.Equal(HttpStatusCode.Accepted, stripe.StatusCode);
-        Assert.Equal(2, await _harness.CountDeliveriesAsync());
-        Assert.Equal(1, await _harness.CountDeliveriesAsync(otherTenant));
+        Assert.Equal(2, await _harness.CountWebhooksAsync());
+        Assert.Equal(1, await _harness.CountWebhooksAsync(otherTenant));
     }
 
     [Fact]
@@ -149,7 +172,7 @@ public sealed class StorageTests(PostgresFixture postgres) : IAsyncDisposable
 
         Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
         Assert.Equal(0, await _harness.CountKeysAsync());
-        Assert.Equal(0, await _harness.CountDeliveriesAsync());
+        Assert.Equal(0, await _harness.CountWebhooksAsync());
 
         using var retry = await SendGitHubAsync(deliveryId, Body);
 

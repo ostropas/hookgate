@@ -18,8 +18,43 @@ services:
       timeout: 3s
       retries: 30
 
+  kafka:
+    image: apache/kafka:4.4.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # kafka:9092 for containers on the compose network, localhost:9094 for a Worker run from the IDE.
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,HOST://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,HOST://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # Topics are created by the Worker with explicit settings, never by a stray produce or consume.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms512m -Xmx512m
+    ports:
+      - "9094:9094"
+    volumes:
+      - kafkadata:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 10s
+
   api:
-    build: .
+    build:
+      context: .
+      target: api
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=hookgate;Username=hookgate;Password=hookgate"
@@ -30,5 +65,31 @@ services:
       postgres:
         condition: service_healthy
 
+  worker:
+    build:
+      context: .
+      target: worker
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=hookgate;Username=hookgate;Password=hookgate"
+      Kafka__BootstrapServers: "kafka:9092"
+    # Must exceed the Worker's shutdown timeout, Kafka:MessageTimeout (30 s) + 15 s, plus the producer's 5 s flush.
+    # Raise it together with Kafka:MessageTimeout.
+    stop_grace_period: 55s
+    # The Worker exits after a fatal producer error and expects to be started again.
+    restart: unless-stopped
+    ports:
+      # Health endpoints only; nothing else listens. Not published in deploy/.
+      - "8081:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      # The API applies the migrations; until it has, the Worker's passes fail and are retried.
+      api:
+        condition: service_started
+
 volumes:
   pgdata:
+  kafkadata:

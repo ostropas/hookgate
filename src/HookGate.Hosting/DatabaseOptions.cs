@@ -1,6 +1,7 @@
 using System.ComponentModel.DataAnnotations;
+using Microsoft.Extensions.Options;
 
-namespace HookGate.Api.Configuration;
+namespace HookGate.Hosting;
 
 public sealed class DatabaseOptions
 {
@@ -12,3 +13,6 @@ public sealed class DatabaseOptions
 
     public bool MigrateOnStartup { get; set; }
 }
+
+[OptionsValidator]
+internal sealed partial class DatabaseOptionsValidator : IValidateOptions<DatabaseOptions>;

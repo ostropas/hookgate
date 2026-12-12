@@ -7,11 +7,16 @@ public sealed class HookGateDbContext(DbContextOptions<HookGateDbContext> option
 {
     private const int ProviderNameMaxLength = 32;
 
+    // W3C trace context, version 00: 2 + 1 + 32 + 1 + 16 + 1 + 2 characters.
+    private const int TraceParentMaxLength = 55;
+
+    public const int LastErrorMaxLength = 500;
+
     public DbSet<TenantSecret> TenantSecrets => Set<TenantSecret>();
 
-    public DbSet<DeliveryKey> DeliveryKeys => Set<DeliveryKey>();
+    public DbSet<WebhookKey> WebhookKeys => Set<WebhookKey>();
 
-    public DbSet<Delivery> Deliveries => Set<Delivery>();
+    public DbSet<Webhook> Webhooks => Set<Webhook>();
 
     public DbSet<OutboxMessage> Outbox => Set<OutboxMessage>();
 
@@ -30,26 +35,26 @@ public sealed class HookGateDbContext(DbContextOptions<HookGateDbContext> option
             entity.HasIndex(secret => new { secret.TenantId, secret.Provider }).HasDatabaseName("tenant_secrets_tenant_provider_idx");
         });
 
-        modelBuilder.Entity<DeliveryKey>(entity =>
+        modelBuilder.Entity<WebhookKey>(entity =>
         {
-            entity.ToTable("delivery_keys");
-            entity.HasKey(key => new { key.TenantId, key.Provider, key.DeliveryId }).HasName("delivery_keys_pkey");
+            entity.ToTable("webhook_keys");
+            entity.HasKey(key => new { key.TenantId, key.Provider, key.DeliveryId }).HasName("webhook_keys_pkey");
             entity.Property(key => key.TenantId).HasColumnName("tenant_id").HasMaxLength(TenantSlug.MaxLength);
             entity.Property(key => key.Provider).HasColumnName("provider").HasMaxLength(ProviderNameMaxLength);
             entity.Property(key => key.DeliveryId).HasColumnName("delivery_id").HasMaxLength(Core.Providers.DeliveryId.MaxLength);
             entity.Property(key => key.ReceivedAt).HasColumnName("received_at");
         });
 
-        modelBuilder.Entity<Delivery>(entity =>
+        modelBuilder.Entity<Webhook>(entity =>
         {
-            entity.ToTable("deliveries");
-            entity.HasKey(delivery => new { delivery.Id, delivery.ReceivedAt }).HasName("deliveries_pkey");
-            entity.Property(delivery => delivery.Id).HasColumnName("id").ValueGeneratedNever();
-            entity.Property(delivery => delivery.ReceivedAt).HasColumnName("received_at");
-            entity.Property(delivery => delivery.TenantId).HasColumnName("tenant_id").HasMaxLength(TenantSlug.MaxLength);
-            entity.Property(delivery => delivery.Provider).HasColumnName("provider").HasMaxLength(ProviderNameMaxLength);
-            entity.Property(delivery => delivery.DeliveryId).HasColumnName("delivery_id").HasMaxLength(Core.Providers.DeliveryId.MaxLength);
-            entity.Property(delivery => delivery.Body).HasColumnName("body").HasColumnType("jsonb");
+            entity.ToTable("webhooks");
+            entity.HasKey(webhook => new { webhook.Id, webhook.ReceivedAt }).HasName("webhooks_pkey");
+            entity.Property(webhook => webhook.Id).HasColumnName("id").ValueGeneratedNever();
+            entity.Property(webhook => webhook.ReceivedAt).HasColumnName("received_at");
+            entity.Property(webhook => webhook.TenantId).HasColumnName("tenant_id").HasMaxLength(TenantSlug.MaxLength);
+            entity.Property(webhook => webhook.Provider).HasColumnName("provider").HasMaxLength(ProviderNameMaxLength);
+            entity.Property(webhook => webhook.DeliveryId).HasColumnName("delivery_id").HasMaxLength(Core.Providers.DeliveryId.MaxLength);
+            entity.Property(webhook => webhook.Body).HasColumnName("body").HasColumnType("jsonb");
         });
 
         modelBuilder.Entity<OutboxMessage>(entity =>
@@ -61,7 +66,16 @@ public sealed class HookGateDbContext(DbContextOptions<HookGateDbContext> option
             entity.Property(message => message.EventReceivedAt).HasColumnName("event_received_at");
             entity.Property(message => message.CreatedAt).HasColumnName("created_at");
             entity.Property(message => message.PublishedAt).HasColumnName("published_at");
-            entity.HasIndex(message => message.Id).HasDatabaseName("outbox_unpublished_idx").HasFilter("published_at IS NULL");
+            entity.Property(message => message.TraceParent).HasColumnName("traceparent").HasMaxLength(TraceParentMaxLength);
+            entity.Property(message => message.BodyBytes).HasColumnName("body_bytes");
+            entity.Property(message => message.AvailableAt).HasColumnName("available_at");
+            entity.Property(message => message.ClaimToken).HasColumnName("claim_token");
+            entity.Property(message => message.Attempts).HasColumnName("attempts");
+            entity.Property(message => message.ParkedAt).HasColumnName("parked_at");
+            entity.Property(message => message.LastError).HasColumnName("last_error").HasMaxLength(LastErrorMaxLength);
+            entity.HasIndex(message => new { message.AvailableAt, message.Id })
+                .HasDatabaseName("outbox_due_idx")
+                .HasFilter("published_at IS NULL AND parked_at IS NULL");
         });
     }
 }

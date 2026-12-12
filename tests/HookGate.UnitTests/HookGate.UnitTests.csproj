@@ -13,6 +13,8 @@
   <ItemGroup>
     <ProjectReference Include="../../src/HookGate.Api/HookGate.Api.csproj" />
     <ProjectReference Include="../../src/HookGate.Core/HookGate.Core.csproj" />
+    <ProjectReference Include="../../src/HookGate.Hosting/HookGate.Hosting.csproj" />
+    <ProjectReference Include="../../src/HookGate.Worker/HookGate.Worker.csproj" />
   </ItemGroup>
 
   <ItemGroup>

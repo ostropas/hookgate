@@ -3,7 +3,7 @@ using Npgsql;
 
 namespace HookGate.Infrastructure.Persistence;
 
-public sealed class DeliveryPartitions(NpgsqlDataSource dataSource)
+public sealed class WebhookPartitions(NpgsqlDataSource dataSource)
 {
     public async Task<IReadOnlyList<string>> EnsureAsync(DateTimeOffset now, int monthsAhead, CancellationToken cancellationToken)
     {
@@ -25,7 +25,7 @@ public sealed class DeliveryPartitions(NpgsqlDataSource dataSource)
     }
 
     public static string NameFor(DateTimeOffset month) =>
-        string.Create(CultureInfo.InvariantCulture, $"deliveries_y{month.UtcDateTime:yyyy}m{month.UtcDateTime:MM}");
+        string.Create(CultureInfo.InvariantCulture, $"webhooks_y{month.UtcDateTime:yyyy}m{month.UtcDateTime:MM}");
 
     private static async Task<bool> CreateIfMissingAsync(NpgsqlConnection connection, DateTimeOffset month, CancellationToken cancellationToken)
     {
@@ -43,7 +43,7 @@ public sealed class DeliveryPartitions(NpgsqlDataSource dataSource)
         // behind a long transaction this gives up and is retried, instead of holding ingest inserts back for
         // as long as that transaction runs.
         await using (var lockParent = new NpgsqlCommand(
-            "SET LOCAL lock_timeout = '2s'; LOCK TABLE deliveries IN SHARE ROW EXCLUSIVE MODE", connection, transaction))
+            "SET LOCAL lock_timeout = '2s'; LOCK TABLE webhooks IN SHARE ROW EXCLUSIVE MODE", connection, transaction))
         {
             await lockParent.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -60,11 +60,11 @@ public sealed class DeliveryPartitions(NpgsqlDataSource dataSource)
         {
             BatchCommands =
             {
-                new NpgsqlBatchCommand($"CREATE TABLE {name} (LIKE deliveries INCLUDING DEFAULTS INCLUDING CONSTRAINTS)"),
+                new NpgsqlBatchCommand($"CREATE TABLE {name} (LIKE webhooks INCLUDING DEFAULTS INCLUDING CONSTRAINTS)"),
                 new NpgsqlBatchCommand(
-                    $"WITH moved AS (DELETE FROM deliveries_default WHERE received_at >= {from} AND received_at < {to} RETURNING *) "
+                    $"WITH moved AS (DELETE FROM webhooks_default WHERE received_at >= {from} AND received_at < {to} RETURNING *) "
                     + $"INSERT INTO {name} SELECT * FROM moved"),
-                new NpgsqlBatchCommand($"ALTER TABLE deliveries ATTACH PARTITION {name} FOR VALUES FROM ({from}) TO ({to})"),
+                new NpgsqlBatchCommand($"ALTER TABLE webhooks ATTACH PARTITION {name} FOR VALUES FROM ({from}) TO ({to})"),
             },
         };
         await batch.ExecuteNonQueryAsync(cancellationToken);

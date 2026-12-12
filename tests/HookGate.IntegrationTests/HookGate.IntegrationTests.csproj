@@ -12,11 +12,14 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/HookGate.Api/HookGate.Api.csproj" />
+    <!-- Aliased: the API and the Worker both have a top-level Program class. -->
+    <ProjectReference Include="../../src/HookGate.Worker/HookGate.Worker.csproj" Aliases="worker" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
     <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" />
+    <PackageReference Include="Testcontainers.Kafka" />
     <PackageReference Include="Testcontainers.PostgreSql" />
     <PackageReference Include="xunit.v3" />
   </ItemGroup>

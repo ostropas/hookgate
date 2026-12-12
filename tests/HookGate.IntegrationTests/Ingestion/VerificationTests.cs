@@ -132,7 +132,7 @@ public sealed class VerificationTests(PostgresFixture postgres) : IAsyncDisposab
 
         Assert.Equal(HttpStatusCode.Accepted, first.StatusCode);
         Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
-        Assert.Equal(1, await _harness.CountDeliveriesAsync());
+        Assert.Equal(1, await _harness.CountWebhooksAsync());
     }
 
     private async Task<HttpStatusCode> SendGitHubAsync(string secret)

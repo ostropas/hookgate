@@ -1,21 +1,23 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 
-namespace HookGate.Api.Hosting;
+namespace HookGate.Hosting;
 
-internal static class HealthChecks
+public static class HealthRegistration
 {
-    private const string ReadyTag = "ready";
+    public const string ReadyTag = "ready";
 
-    public static IServiceCollection AddHookGateHealthChecks(this IServiceCollection services)
+    public static IHealthChecksBuilder AddHookGateHealthChecks(this IServiceCollection services)
     {
         // Without a connection string AddNpgSql() uses the NpgsqlDataSource from DI, i.e. the app's own pool.
-        services.AddHealthChecks()
+        return services.AddHealthChecks()
             .AddNpgSql(name: "postgres", tags: [ReadyTag], timeout: TimeSpan.FromSeconds(3));
-
-        return services;
     }
 
     public static IEndpointRouteBuilder MapHookGateHealthChecks(this IEndpointRouteBuilder endpoints)
