@@ -21,8 +21,8 @@ Configuration comes from `appsettings*.json`, environment variables (`Connection
 | `src/HookGate.Api` | HTTP host: ingestion endpoints, admin API (Entra ID bearer tokens), health checks | exists |
 | `src/HookGate.Core` | No ASP.NET or infrastructure dependencies: models, HMAC verification, timestamp window, provider definitions, interfaces | exists |
 | `src/HookGate.Hosting` | Shared by both hosts: `DatabaseOptions`, the `NpgsqlDataSource`, health endpoints | exists |
-| `src/HookGate.Infrastructure` | EF Core `DbContext` and migrations, hot-path SQL, outbox publisher, Kafka producer and topic, Redis | exists; Kafka consumer at 3b, Redis at 5 |
-| `src/HookGate.Worker` | Outbox publisher service; fan-out consumer and delivery executor | publisher exists; the rest at 3b |
+| `src/HookGate.Infrastructure` | EF Core `DbContext` and migrations, hot-path SQL, monthly partitions and retention, outbox publisher, Kafka producer, topic and consumer, fan-out, delivery executor and the subscribers' `HttpClient`, Redis | exists; Redis at 5 |
+| `src/HookGate.Worker` | Hosted services: outbox publisher, fan-out consumer, delivery executor, partition and retention maintenance | exists |
 | `tests/HookGate.UnitTests` | xUnit v3, no I/O | exists |
 | `tests/HookGate.IntegrationTests` | `WebApplicationFactory` plus Testcontainers; one container per assembly via `AssemblyFixture`. The Worker is referenced with the alias `worker` (both hosts have a top-level `Program`) | exists |
 | `bench/HookGate.Benchmarks` | BenchmarkDotNet for the hot path | stage 7 |
@@ -61,7 +61,7 @@ Follow these unless the task is to change them:
 - Logging through `ILogger` with source-generated `[LoggerMessage]` methods in a `Log` class per area; message templates with named placeholders, never string interpolation. JSON console output outside Development.
 - PostgreSQL through EF Core for the admin side and migrations; raw SQL or Dapper on the hot path only where a benchmark shows it pays off. Schema changes only through new EF Core migrations; partitioning and `LISTEN/NOTIFY` triggers go in migrations as raw SQL.
 - Kafka through `Confluent.Kafka` directly, no MassTransit.
-- Calls to subscribers through a typed `HttpClient` with `AddStandardResilienceHandler` from `Microsoft.Extensions.Http.Resilience` (timeout, retry with jitter, circuit breaker).
+- Calls to subscribers through a named `HttpClient` from `IHttpClientFactory` (the executor is a singleton, so not a typed client) with `AddStandardResilienceHandler` from `Microsoft.Extensions.Http.Resilience` (timeout, retry with jitter, circuit breaker).
 - Admin authentication with `AddJwtBearer`, `Authority` and `Audience` from validated options, pointing at Microsoft Entra ID. No login endpoints, no token issuing, no identity container. Integration tests sign tokens with a test key by overriding the JwtBearer options; local development uses `dotnet user-jwts`. Entra ID is never needed in tests or CI.
 - `System.Threading.Channels` for in-process queues; no hand-written object pools.
 - Tests hit real PostgreSQL, Kafka and Redis in Testcontainers, not in-memory fakes of the database.
@@ -108,8 +108,8 @@ Stages in the agreed order. Update the status when a stage is merged.
 | 1 | Solution, Minimal API, validated options, logging, health checks, Compose, CI | done |
 | 2 | Ingestion: per-provider endpoints, HMAC with two active secrets, timestamp window, dedup, webhook and outbox in one transaction, time-partitioned webhooks table | done |
 | 3a | Publishing: Worker host, Kafka in Compose, outbox publisher with `NOTIFY` wake-up, rows marked published only after the broker's acknowledgement, event envelope with trace context | done |
-| 3b | Delivery: subscriptions and fan-out consumer (offsets committed only after the delivery rows are stored), delivery executor working from PostgreSQL with a lease, typed `HttpClient` with the standard resilience handler per subscriber host, signed outgoing requests, SSRF protection, scheduled retries with backoff, dead letters as a status on the delivery row, retention jobs | next |
-| 3c | Protection and deployment: in-process rate limit on ingestion (`429`), images in GHCR, `deploy/compose.prod.yaml` with per-container memory limits, Caddy, deploy script with rollback and `deploy.yml`, all verified against local Docker | planned |
+| 3b | Delivery: subscriptions and fan-out consumer (offsets committed only after the delivery rows are stored), delivery executor working from PostgreSQL with a lease, a named `HttpClient` with the standard resilience handler per subscriber host, signed outgoing requests, SSRF protection, scheduled retries with backoff, dead letters as a status on the delivery row, retention jobs | done |
+| 3c | Protection and deployment: in-process rate limit on ingestion (`429`), images in GHCR, `deploy/compose.prod.yaml` with per-container memory limits, Caddy, deploy script with rollback and `deploy.yml`, all verified against local Docker | next |
 | 3d | First deploy to the VPS and measured memory in the README | waits for a VPS |
 | 4 | Admin API secured by Microsoft Entra ID (bearer tokens, app roles `admin` and `viewer`): tenants, providers, subscriptions, secret rotation, deliveries, replay | planned |
 | 5 | Redis: tenant config and secret cache with invalidation from the admin API, deduplication pre-check (read before the transaction, written only after the commit), distributed rate limiting | planned |

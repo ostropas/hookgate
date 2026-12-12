@@ -3,7 +3,7 @@ using HookGate.Infrastructure.Persistence;
 namespace HookGate.Api.Hosting;
 
 internal sealed class WebhookPartitionService(
-    WebhookPartitions partitions,
+    MonthlyPartitions partitions,
     TimeProvider timeProvider,
     ILogger<WebhookPartitionService> logger) : BackgroundService
 {
@@ -19,7 +19,7 @@ internal sealed class WebhookPartitionService(
             var delay = Interval;
             try
             {
-                foreach (var partition in await partitions.EnsureAsync(timeProvider.GetUtcNow(), MonthsAhead, stoppingToken))
+                foreach (var partition in await partitions.EnsureAsync(PartitionedTable.Webhooks, timeProvider.GetUtcNow(), MonthsAhead, stoppingToken))
                 {
                     logger.WebhookPartitionCreated(partition);
                 }

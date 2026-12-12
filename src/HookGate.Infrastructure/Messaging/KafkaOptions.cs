@@ -22,6 +22,10 @@ public sealed class KafkaOptions
     [Range(typeof(TimeSpan), "01:00:00", "365.00:00:00")]
     public TimeSpan TopicRetention { get; set; } = TimeSpan.FromDays(7);
 
+    [Required]
+    [RegularExpression("^[A-Za-z0-9._-]{1,249}$")]
+    public string ConsumerGroup { get; set; } = "hookgate-fanout";
+
     [Range(typeof(TimeSpan), "00:00:05", "00:05:00")]
     public TimeSpan MessageTimeout { get; set; } = TimeSpan.FromSeconds(30);
 }

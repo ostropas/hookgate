@@ -21,7 +21,10 @@ public sealed class MigrationTests(PostgresFixture postgres)
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(
-            ["outbox", "tenant_secrets", "webhook_keys", "webhooks", "webhooks_default"],
+            [
+                "deliveries", "deliveries_default", "delivery_attempts", "delivery_attempts_default", "outbox",
+                "subscription_secrets", "subscriptions", "tenant_secrets", "webhook_keys", "webhooks", "webhooks_default",
+            ],
             await TablesAsync(connectionString));
     }
 
@@ -54,7 +57,9 @@ public sealed class MigrationTests(PostgresFixture postgres)
         Assert.Equal(1L, await ScalarAsync(dataSource, "SELECT count(*) FROM webhook_keys"));
         Assert.Equal(
             0L,
-            await ScalarAsync(dataSource, "SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relname LIKE 'deliver%'"));
+            await ScalarAsync(
+                dataSource,
+                "SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace AND (relname LIKE 'deliveries_y%' OR relname LIKE 'delivery_keys%')"));
     }
 
     [Fact]

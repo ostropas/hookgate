@@ -26,6 +26,20 @@ internal static class KafkaClients
         AllowAutoCreateTopics = false,
     };
 
+    // Offsets are stored and committed by hand, only after the deliveries for the messages are committed in PostgreSQL.
+    public static ConsumerConfig Consumer(KafkaOptions options) => new()
+    {
+        BootstrapServers = options.BootstrapServers,
+        ClientId = ClientId,
+        GroupId = options.ConsumerGroup,
+        EnableAutoCommit = false,
+        EnableAutoOffsetStore = false,
+        AutoOffsetReset = AutoOffsetReset.Earliest,
+        AllowAutoCreateTopics = false,
+        FetchMaxBytes = MaxMessageBytes * 2,
+        MaxPartitionFetchBytes = MaxMessageBytes,
+    };
+
     // A metadata request for a missing topic would otherwise let a broker with auto-creation on create it with
     // the broker's defaults, a 1 MiB message limit among them, before the Worker creates it with its own.
     public static AdminClientConfig Admin(KafkaOptions options) => new()
