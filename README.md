@@ -23,9 +23,9 @@ flowchart LR
 
 **Ingestion** (`HookGate.Api`): `POST /webhooks/{provider}/{tenant}` reads the raw body with a size limit, checks the signature headers and the timestamp window, resolves the tenant's secrets, verifies the HMAC, and writes the deduplication key, the webhook and an outbox row in one PostgreSQL transaction. A delivery id that is already stored makes the request a duplicate, and nothing is written again. Only after the commit does it answer `202`. The exact contract is in [Ingestion contract](#ingestion-contract).
 
-**Publishing** (`HookGate.Worker`, *planned*): the outbox publisher wakes on `NOTIFY` (with a slow poll as a safety net), claims rows with `SELECT … FOR UPDATE SKIP LOCKED` so several replicas can run side by side, produces them to Kafka and marks them published.
+**Publishing** (`HookGate.Worker`, *planned*): the outbox publisher wakes on `NOTIFY` (with a slow poll as a safety net), claims rows with `SELECT … FOR UPDATE SKIP LOCKED` so several replicas can run side by side, produces them to Kafka and marks a row published only after the broker has acknowledged it. See [Where a crash may land](#where-a-crash-may-land).
 
-**Delivery** (`HookGate.Worker`, *planned*): the dispatcher consumes events, POSTs them to subscriber endpoints through a typed `HttpClient` with a resilience pipeline, records every attempt, schedules retries with exponential backoff in PostgreSQL and moves events that keep failing to a dead-letter table, from which an operator can replay them through the admin API.
+**Delivery** (`HookGate.Worker`, *planned*): the dispatcher has two parts. The fan-out consumer reads events from Kafka, inserts one delivery row per active subscription of the tenant and provider, and commits the offset once those rows are committed. The delivery executor works from PostgreSQL: it claims the deliveries that are due, first attempts and retries alike, and POSTs each to its subscriber endpoint through a typed `HttpClient` with a resilience pipeline. Requests are signed with the subscription's secret and sent only to public addresses. It records every attempt, schedules a retry with exponential backoff, and moves a delivery that keeps failing to a dead-letter table, from which an operator can replay it through the admin API. See [Subscribers and fan-out](#subscribers-and-fan-out), [Every attempt runs from PostgreSQL](#every-attempt-runs-from-postgresql) and [Outgoing requests: signed and confined to public addresses](#outgoing-requests-signed-and-confined-to-public-addresses).
 
 **Administration** (`HookGate.Api`, *planned*): a REST API for tenants, providers, secret rotation, delivery history and replay. It accepts bearer tokens issued by Microsoft Entra ID and authorizes by app role.
 
@@ -64,19 +64,96 @@ Up to two secrets are active per tenant and provider. A secret can have an expir
 
 Every step can repeat: a provider retries after a timeout, the publisher may crash between producing a message and marking the row, the dispatcher may lose a subscriber's `200`. Kafka's exactly-once semantics cover reads and writes inside Kafka only; they can't make an HTTP call to an external subscriber happen exactly once. So the system is at-least-once end to end, every event carries a stable id, and consumers are expected to be idempotent on it. This is the same contract the large webhook providers offer.
 
+### Where a crash may land
+
+*Planned* for stage 3. At-least-once holds only if each step records its progress after the work it stands for is durable, never before. Three places decide this.
+
+The publisher marks an outbox row published only after the broker has acknowledged the message. It claims a batch with `FOR UPDATE SKIP LOCKED` inside a transaction, produces with `acks=all` and idempotence enabled, waits for the delivery report of every message, marks the rows whose report says persisted, and commits. A row whose produce failed or timed out stays unmarked and is claimed again on the next pass. A crash between the acknowledgement and the commit publishes the row twice; marking first and crashing before the acknowledgement would lose it. The batch size and `message.timeout.ms` bound how long the transaction stays open. A failed row can be overtaken by later ones, so events are not ordered, which webhook providers don't promise either.
+
+The fan-out consumer commits a Kafka offset only after the delivery rows for that event are committed in PostgreSQL. Auto-commit of offsets is off. A crash between the two makes Kafka hand the message over again, and the insert with `ON CONFLICT DO NOTHING` then adds nothing. Committing the offset first would drop the event whenever the Worker dies before the rows exist.
+
+The delivery executor never holds a transaction across an HTTP call. It claims a delivery in a short transaction by setting a lease on the row, sends the request, and then writes the attempt and the new state (delivered, retry scheduled, or dead-lettered) in a second transaction that also releases the lease. That write applies only if the lease is still the executor's own. If the executor dies mid-attempt, the lease runs out and another replica takes the delivery; if it died after the subscriber's `200`, the request goes out a second time, which is the duplicate the subscriber deduplicates by event id. The lease is longer than the total timeout of one attempt, so an attempt that is still running is never taken over.
+
+Each order is tested by stopping the step in between: a produce that fails after the claim leaves the row unpublished, a consumer that stops before the offset commit gets the message again without a second delivery row, and a delivery whose executor disappears is attempted again once the lease has run out.
+
 ### Why Redis when there is a unique index
 
-The unique index on `(tenant_id, provider, delivery_id)` is the source of truth for deduplication: it is transactional and survives restarts. It sits on a table of its own, for the reason given in [Storage layout](#storage-layout). Redis `SET NX EX` sits in front of it as a cheap filter, so a burst of provider retries is rejected without opening a database transaction. Redis alone would not be enough: keys expire, can be evicted, and can be lost on failover. If Redis is unavailable, requests fall through to the index and the outcome is the same, only slower. Redis also caches tenant secrets (invalidated by the admin API) and backs a rate limiter shared by all API replicas.
+The unique index on `(tenant_id, provider, delivery_id)` is the source of truth for deduplication: it is transactional and survives restarts. It sits on a table of its own, for the reason given in [Storage layout](#storage-layout). Redis sits in front of it as a cheap filter, so a burst of provider retries is answered without opening a database transaction. Redis alone would not be enough: keys expire, can be evicted, and can be lost on failover. If Redis is unavailable, requests fall through to the index and the outcome is the same, only slower. Redis also caches tenant secrets (invalidated by the admin API) and backs a rate limiter shared by all API replicas.
+
+*Planned* for stage 5. The order of the Redis write and the commit matters, because a hit is answered `200` without asking PostgreSQL. The obvious form, `SET NX EX` before the transaction, loses webhooks: if the transaction then fails, the key is already there, the provider's retry is taken for a duplicate, and the webhook is never stored. So the request only reads the key before the transaction and writes it after the commit:
+
+1. `GET` the key. A hit means some request has committed this delivery; answer `200`.
+2. On a miss or a Redis error, run the transaction. The index decides, as it does without Redis.
+3. After the commit, and also when the index reports a duplicate, `SET` the key with an expiry. A failure here is logged and ignored: the next retry takes the slower path.
+
+A key therefore exists only for a delivery that is committed. Its expiry is shorter than the retention of the deduplication keys in PostgreSQL, so Redis never remembers a delivery the index has forgotten. One case is left to the operator: restoring PostgreSQL to an earlier point in time leaves keys for webhooks that no longer exist, so the Redis keys are flushed as part of a restore. A test fails the transaction after a miss and checks that the retry is stored and answered `202`.
 
 ### Why Kafka
 
-Kafka keeps events after they are consumed, so a dispatcher bug can be fixed and events replayed from an offset. Consumer groups spread delivery across Worker replicas. In phase 2, ClickHouse reads the same topic through its Kafka table engine for delivery analytics without any extra .NET code. RabbitMQ would also fit a pure task queue, and per-message retries are simpler there; here replay and the second consumer weighed more. The client is `Confluent.Kafka` without an abstraction layer, so producer settings such as idempotence and `acks=all` stay visible.
+Kafka keeps events after they are consumed, so a dispatcher bug can be fixed and events replayed from an offset. Consumer groups spread fan-out across Worker replicas. In phase 2, ClickHouse reads the same topic through its Kafka table engine for delivery analytics without any extra .NET code. RabbitMQ would also fit a pure task queue, and per-message retries are simpler there; here replay and the second consumer weighed more. The client is `Confluent.Kafka` without an abstraction layer, so producer settings such as idempotence and `acks=all` stay visible.
+
+Kafka carries events from the outbox to fan-out and keeps them for replay and other consumers. It is not the queue for delivery attempts; that is PostgreSQL, for the reasons in [Every attempt runs from PostgreSQL](#every-attempt-runs-from-postgresql).
 
 ### Two retry layers, on purpose
 
-Delivery to a subscriber is retried at two levels with different jobs. Inside one attempt, the standard resilience handler from `Microsoft.Extensions.Http.Resilience` (Polly) covers blips: a per-try timeout, a few retries with jitter over seconds, and a circuit breaker so a dead subscriber isn't hammered. Its total timeout stays well below the Kafka consumer's `max.poll.interval.ms`, so a slow subscriber can't get the Worker kicked out of its consumer group. If the attempt still fails, the next try is scheduled in PostgreSQL with exponential backoff over minutes to hours, and after the last one the event moves to the dead-letter table. That state survives Worker restarts and deploys, which in-memory retries can't. Keeping the layers separate avoids multiplied retries: nothing else on the path retries.
+Delivery to a subscriber is retried at two levels with different jobs. Inside one attempt, the standard resilience handler from `Microsoft.Extensions.Http.Resilience` (Polly) covers blips: a per-try timeout, a few retries with jitter over seconds, and a circuit breaker so a dead subscriber isn't hammered. Its total timeout stays well below the lease an executor holds on a delivery, so a slow subscriber can't make two replicas attempt the same delivery at once. If the attempt still fails, the next try is scheduled in PostgreSQL with exponential backoff over minutes to hours, and after the last one the event moves to the dead-letter table. That state survives Worker restarts and deploys, which in-memory retries can't. Keeping the layers separate avoids multiplied retries: nothing else on the path retries.
 
 Polly also retries `POST`. That is acceptable here because delivery is at-least-once anyway and every request carries the event id for the subscriber to deduplicate on.
+
+### Subscribers and fan-out
+
+*Planned* for stage 3. A subscription is an endpoint that receives a tenant's webhooks from one provider: a URL, a signing secret and an active flag, keyed by tenant and provider. A tenant can have several for the same provider. There is no filter by event type; a subscriber gets everything the provider sends for that tenant.
+
+Fan-out happens in the dispatcher, not at ingestion, so the request path stays one transaction of fixed size whatever the number of subscribers. For each consumed event the fan-out consumer reads the active subscriptions and inserts one delivery row per subscription, due immediately, with `ON CONFLICT DO NOTHING` on the event and subscription. That insert is what makes a redelivered Kafka message harmless. From there each delivery has its own status, attempt count, next attempt time and dead-letter entry, so one dead endpoint doesn't hold back the others.
+
+The set of subscribers is fixed when the event is first dispatched. A subscription added later doesn't receive older events, and one that is deactivated stops receiving attempts, including retries already scheduled. An event with no active subscription is marked as having nothing to deliver and its offset is committed.
+
+Any `2xx` is success. Everything else is a failed attempt: other status codes, redirects, timeouts and connection errors. Only the status code and the duration are recorded; the response body is read up to a small limit and never stored.
+
+Until the admin API arrives in stage 4, subscriptions are inserted with SQL, like tenant secrets.
+
+### Every attempt runs from PostgreSQL
+
+*Planned* for stage 3. A failed attempt leaves a delivery row with the time of the next one. Something has to pick it up when that time comes, and the same component can just as well make the first attempt. So the Kafka consumer only fans out, and one executor makes every attempt from the delivery rows: it claims the rows that are due with `FOR UPDATE SKIP LOCKED` and a lease, so replicas share the work, and sends up to `Delivery:MaxConcurrency` requests at a time. It wakes on `NOTIFY` when new deliveries are inserted and polls for retries that have come due.
+
+What this buys:
+
+- One delivery path. A first attempt and a tenth go through the same code, the same signing and the same checks.
+- No HTTP call inside the Kafka poll loop. With several subscribers per event, attempts made by the consumer would add up towards `max.poll.interval.ms`, and one slow subscriber would hold back every event behind it in the partition.
+- Retries don't need Kafka to be up, and the delivery state has one home.
+
+What it costs:
+
+- PostgreSQL is the work queue for every delivery, so each attempt pays one more write, for the claim. Stage 7 measures it.
+- A first attempt starts when the executor wakes, not when the message is consumed.
+- Kafka does less on the delivery side than the diagram suggests: it is transport, a replayable log and the feed for other consumers, not the delivery queue.
+
+The alternatives were considered. Letting the consumer make the first attempt and a poller the retries keeps Kafka busier, but leaves two delivery paths and the HTTP call in the poll loop. Publishing due retries back to a Kafka topic gives one executor, but adds a second outbox with its own duplicate window and makes retries depend on the broker. Delay topics in Kafka alone would move retry state out of PostgreSQL, where the admin API needs it for statuses and replay.
+
+The trace context that arrives in the Kafka message is stored on the delivery row, so every attempt continues the trace of the webhook it belongs to.
+
+### Outgoing requests: signed and confined to public addresses
+
+*Planned* for stage 3, before the first public deploy.
+
+**Signature.** A subscriber has to be able to tell that a request comes from the gateway, and the provider's own signature can't serve: the stored body is not byte-identical to what the provider signed (see [Storage layout](#storage-layout)). Each request is signed with the subscription's secret following the [Standard Webhooks](https://www.standardwebhooks.com/) specification: the headers `webhook-id` (the stable event id), `webhook-timestamp` (the time of this attempt) and `webhook-signature` (`v1,` and the base64 HMAC-SHA256 of `<id>.<timestamp>.<body>`). The id and the timestamp are inside the signed content, so a captured request can't be replayed under a new id and stops verifying once the subscriber's tolerance window has passed. Every retry is signed again with its own timestamp. During a rotation the header carries one signature per active secret, at most two, the same rule the gateway applies to incoming webhooks. A published format means a subscriber can verify with an existing library instead of code written for this gateway.
+
+**SSRF.** Subscriber URLs are data that the gateway fetches from inside its own network, next to PostgreSQL, Kafka, Redis and the cloud metadata endpoint. Without a check, a subscription pointing at `http://169.254.169.254/` or `http://postgres:5432/` turns the Worker into a proxy into that network. The checks:
+
+- Only `https` URLs without credentials in them are accepted.
+- The address is checked when the connection is made, not when the subscription is saved. The handler's connect callback resolves the host, refuses every address that is not public (loopback, private, link-local, carrier-grade NAT, unique-local and IPv4-mapped IPv6, multicast, unspecified), and connects to the address it has just checked. Checking the URL at registration alone would not hold: the name can resolve to a public address then and to a private one at delivery time.
+- Redirects are not followed. A `3xx` is a failed attempt, so a public endpoint can't forward the request inwards.
+- No proxy from the environment is used, and the response is read up to a fixed limit.
+
+`Delivery:AllowPrivateNetworks` turns the address check off so that tests and local runs can deliver to a server on the same machine. It defaults to `false` and is never set in `deploy/`.
+
+### Rate limiting
+
+*Planned* for stage 3, before the first public deploy. Verification has to look up the tenant's secrets, so every request, signed or not, costs a PostgreSQL query. Without a limit, anyone who finds the URL can spend the connection pool.
+
+Stage 3 adds the rate limiter that ships with ASP.NET Core, in process: a token bucket per client address on the ingestion endpoints, applied before the body is read or the database is touched. A request over the limit gets `429` with `Retry-After` and a problem document. Behind Caddy the client address comes from `X-Forwarded-For`, which is trusted only from the proxy's network; otherwise every caller would share one bucket.
+
+The limit is a guard against floods, not traffic shaping, and it is set well above any provider's real rate: providers send for all their tenants from a few addresses, and not every provider retries a rejected delivery, so a `429` to legitimate traffic can lose a webhook. The limiter counts per replica. Stage 5 replaces it with the Redis-backed limiter shared by all replicas and adds the secret cache, which removes the query for repeated lookups.
 
 ### Admin authentication with Microsoft Entra ID
 
@@ -197,6 +274,23 @@ The ingestion tests send signed requests through the real API on a fake clock. T
 - **AI review** (`.github/workflows/ai-review.yml`) runs on pull requests: Gemini reviews the diff against the invariants and conventions in `CLAUDE.md` and keeps one comment per pull request, updated on every push with which earlier problems were fixed. It is a second opinion, not a gate.
 - **Deployment** (*planned*): images go to GHCR tagged with the commit SHA. A tagged release or a manual run, after approval in the `production` environment, deploys that exact image to a VPS over SSH with Docker Compose behind Caddy, and rolls back automatically if the new version does not become ready.
 
+### Memory on the VPS
+
+*Planned*; the figures are estimates until the first deploy replaces them with measured ones. Everything runs on one machine, and the broker is the largest tenant of it: Kafka's default heap alone is 1 GB.
+
+| Container | Limit | Note |
+|---|---|---|
+| Kafka (KRaft, one node) | 768 MB | heap capped at 512 MB |
+| PostgreSQL | 512 MB | `shared_buffers` 128 MB |
+| `api` | 256 MB | |
+| `worker` | 256 MB | |
+| Redis (stage 5) | 96 MB | `maxmemory` 64 MB |
+| Caddy | 64 MB | |
+
+That is about 2 GB of limits, so the VPS has 4 GB: a 2 GB machine would leave nothing for the kernel, the page cache Kafka and PostgreSQL rely on, and image pulls during a deploy. Each container gets its limit in `deploy/compose.prod.yaml`, so a leak restarts one container instead of the kernel picking a victim. `grafana/otel-lgtm` (stage 6) needs roughly another 1 GB; whether it fits is measured before that stage.
+
+Redpanda speaks the same protocol and is lighter without a JVM, and `Confluent.Kafka` would not notice the swap. Apache Kafka stays, because the project's claims are about Kafka and the difference at this size, a few hundred megabytes, costs less as RAM than as a second broker to explain.
+
 ## Performance
 
 Not measured yet. Stage 7 adds BenchmarkDotNet for the hot path (signature verification, serialization, the database write) and k6 load tests, with the hardware the numbers were taken on.
@@ -207,9 +301,9 @@ Not measured yet. Stage 7 adds BenchmarkDotNet for the hot path (signature verif
 |---|---|---|
 | 1 | Solution, Minimal API, validated options, logging, health checks, Compose, CI | done |
 | 2 | Ingestion: per-provider endpoints, HMAC with two active secrets, timestamp window, dedup, webhook and outbox in one transaction, time-partitioned deliveries table | done |
-| 3 | Publishing and delivery: outbox publisher → Kafka → dispatcher, typed `HttpClient` with the standard resilience handler, scheduled retries with backoff in PostgreSQL, dead-letter, statuses; images in GHCR; first deploy to the VPS | next |
-| 4 | Admin API secured by Microsoft Entra ID (bearer tokens, app roles `admin` and `viewer`): tenants, providers, secret rotation, deliveries, replay | planned |
-| 5 | Redis: tenant config and secret cache with invalidation, `SET NX EX` pre-check, distributed rate limiting | planned |
+| 3 | Publishing and delivery: outbox publisher → Kafka → fan-out consumer → delivery executor working from PostgreSQL; rows marked published only after the broker's acknowledgement, offsets committed only after the delivery rows are stored, attempts claimed with a lease; subscriptions and fan-out; typed `HttpClient` with the standard resilience handler, signed outgoing requests, SSRF protection; scheduled retries with backoff in PostgreSQL, dead-letter, statuses; in-process rate limit on ingestion; images in GHCR; first deploy to the VPS with per-container memory limits | next |
+| 4 | Admin API secured by Microsoft Entra ID (bearer tokens, app roles `admin` and `viewer`): tenants, providers, subscriptions, secret rotation, deliveries, replay | planned |
+| 5 | Redis: tenant config and secret cache with invalidation, deduplication pre-check (read before the transaction, written only after the commit), distributed rate limiting | planned |
 | 6 | Observability: OpenTelemetry traces across Kafka, metrics, Grafana | planned |
 | 7 | Performance: BenchmarkDotNet and k6, numbers and hardware in this README | planned |
 | 8 | Optional: delivery analytics in ClickHouse via the Kafka table engine, Grafana dashboard | optional |
