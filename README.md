@@ -4,7 +4,7 @@ A webhook ingestion gateway on .NET 10. It accepts signed webhooks from several 
 
 The point of the project is the hard parts of ingestion done properly: a success response only after a durable commit, signature checks that don't leak timing, deduplication that survives retries and replica races, delivery semantics stated honestly, and performance claims backed by measurements.
 
-> **Status:** stages 1 and 2 of 7 are done: the skeleton and ingestion. Stage 3 lands in parts; the first, publishing from the outbox to Kafka, is in place. Fan-out and delivery are next. Sections marked *planned* describe the agreed design, not code that exists yet. See [Roadmap](#roadmap).
+> **Status:** stages 1 and 2 of 7 are done: the skeleton and ingestion. Stage 3 lands in parts; publishing from the outbox to Kafka and delivery to subscribers are in place. Rate limiting and deployment are next. Sections marked *planned* describe the agreed design, not code that exists yet. See [Roadmap](#roadmap).
 
 ## Architecture
 
@@ -25,7 +25,7 @@ flowchart LR
 
 **Publishing** (`HookGate.Worker`): the outbox publisher wakes on `NOTIFY` (with a slow poll as a safety net), claims due rows with `FOR UPDATE SKIP LOCKED` and a lease so several replicas can run side by side, produces them to Kafka outside any transaction and marks a row published only after the broker has acknowledged it. See [Where a crash may land](#where-a-crash-may-land) and [Published events](#published-events).
 
-**Delivery** (`HookGate.Worker`, *planned*): the dispatcher has two parts. The fan-out consumer reads events from Kafka, inserts one delivery row per active subscription of the tenant and provider, and commits the offset once those rows are committed. The delivery executor works from PostgreSQL: it claims the deliveries that are due, first attempts and retries alike, and POSTs each to its subscriber endpoint through a typed `HttpClient` with a resilience pipeline. Requests are signed with the subscription's secret and sent only to public addresses. It records every attempt, schedules a retry with exponential backoff, and marks a delivery that keeps failing as dead, from where an operator can replay it through the admin API. See [Dead letters are a status, not a table](#dead-letters-are-a-status-not-a-table). See [Subscribers and fan-out](#subscribers-and-fan-out), [Every attempt runs from PostgreSQL](#every-attempt-runs-from-postgresql) and [Outgoing requests: signed and confined to public addresses](#outgoing-requests-signed-and-confined-to-public-addresses).
+**Delivery** (`HookGate.Worker`): the dispatcher has two parts. The fan-out consumer reads events from Kafka, inserts one delivery row per active subscription of the tenant and provider, and commits the offset once those rows are committed. The delivery executor works from PostgreSQL: it claims the deliveries that are due, first attempts and retries alike, and POSTs each to its subscriber endpoint through an `HttpClient` from `IHttpClientFactory` with a resilience pipeline. Requests are signed with the subscription's secret and sent only to public addresses. It records every attempt, schedules a retry on a backoff schedule, and marks a delivery that keeps failing as dead, from where an operator will replay it through the admin API of stage 4. See [Subscribers and fan-out](#subscribers-and-fan-out), [Every attempt runs from PostgreSQL](#every-attempt-runs-from-postgresql), [Outgoing requests: signed and confined to public addresses](#outgoing-requests-signed-and-confined-to-public-addresses), [Dead letters are a status, not a table](#dead-letters-are-a-status-not-a-table) and [Delivered requests](#delivered-requests).
 
 **Administration** (`HookGate.Api`, *planned*): a REST API for tenants, providers, secret rotation, delivery history and replay. It accepts bearer tokens issued by Microsoft Entra ID and authorizes by app role.
 
@@ -34,12 +34,12 @@ flowchart LR
 | Project | Responsibility | Status |
 |---|---|---|
 | `src/HookGate.Api` | HTTP host: ingestion, health checks; admin API from stage 4 | in use |
-| `src/HookGate.Core` | Models, HMAC verification, timestamp window, provider definitions. No ASP.NET or infrastructure dependencies, so the hot path can be unit-tested and benchmarked in isolation | in use |
+| `src/HookGate.Core` | Models, HMAC verification, timestamp window, provider definitions, outgoing signatures, the retry schedule and the public-address check. No ASP.NET or infrastructure dependencies, so the hot path can be unit-tested and benchmarked in isolation | in use |
 | `src/HookGate.Hosting` | What both hosts share: the PostgreSQL data source and its options, the health endpoints | in use |
-| `src/HookGate.Infrastructure` | EF Core and migrations, the ingest transaction, partitions, the outbox publisher and the Kafka producer; Redis from stage 5 | in use |
-| `src/HookGate.Worker` | Outbox publisher; the fan-out consumer and the delivery executor from stage 3b | in use |
+| `src/HookGate.Infrastructure` | EF Core and migrations, the ingest transaction, partitions and retention, the outbox publisher, the Kafka producer and consumer, fan-out, the delivery executor and its `HttpClient`; Redis from stage 5 | in use |
+| `src/HookGate.Worker` | Background services: outbox publisher, fan-out consumer, delivery executor, partition and retention maintenance | in use |
 | `tests/HookGate.UnitTests` | Pure unit tests | in use |
-| `tests/HookGate.IntegrationTests` | The real API in memory against real PostgreSQL (later Kafka and Redis) in Testcontainers | in use |
+| `tests/HookGate.IntegrationTests` | The real API and Worker in memory against real PostgreSQL and Kafka (later Redis) in Testcontainers, and a real HTTPS subscriber | in use |
 
 `Api` and `Worker` are separate processes: ingestion keeps accepting webhooks while Kafka or a subscriber is down, and each side scales on its own.
 
@@ -67,15 +67,15 @@ Every step can repeat: a provider retries after a timeout, the publisher may cra
 
 ### Where a crash may land
 
-At-least-once holds only if each step records its progress after the work it stands for is durable, never before. Three places decide this. The publisher is in place; the consumer and the executor are *planned* for stage 3b.
+At-least-once holds only if each step records its progress after the work it stands for is durable, never before. Three places decide this: the publisher, the fan-out consumer and the delivery executor.
 
-The publisher marks an outbox row published only after the broker has acknowledged the message. It works like the delivery executor planned below, with a lease instead of a long transaction:
+The publisher marks an outbox row published only after the broker has acknowledged the message. It works like the delivery executor described below, with a lease instead of a long transaction:
 
 1. One statement claims the rows that are due, oldest first, with `FOR UPDATE SKIP LOCKED`, up to `Outbox:BatchSize` rows and `Outbox:MaxBatchBytes` of bodies as `jsonb` prints them. It gives them a lease by moving their due time past `Kafka:MessageTimeout` plus a minute and stamping them with a claim token. No other publisher takes them until the lease runs out.
 2. It reads their webhooks and produces them with `acks=all` and idempotence enabled, outside any transaction, and waits for every acknowledgement.
 3. One transaction records the outcomes, each only if the row still carries the claim token: acknowledged rows are marked published, others get their next due time.
 
-A crash after the acknowledgement and before step 3 publishes the row again when its lease has run out; marking first and crashing before the acknowledgement would lose it. Once events are handed to the producer, shutdown doesn't cut the wait short: the Worker's shutdown timeout and `stop_grace_period` in Compose leave room for the answer and the record, so a deploy doesn't publish its last batch twice.
+A crash after the acknowledgement and before step 3 publishes the row again when its lease has run out; marking first and crashing before the acknowledgement would lose it. Once events are handed to the producer, shutdown doesn't cut the wait short: the Worker's shutdown timeout and `stop_grace_period` in Compose leave room for the answer and the record, so a deploy doesn't publish its last batch twice. The Worker's services stop side by side, so the timeout covers the longest of their waits, not their sum: the publisher's for the broker and the executor's for requests already sent.
 
 An outbox row is due from the time the API received its webhook, and the publisher compares that with its own clock. The hosts keep their clocks in sync over NTP; an API clock ahead of the Worker's would only delay a row to the next poll, by up to `Outbox:PollInterval`.
 
@@ -85,11 +85,11 @@ An idempotent producer that hits a fatal error refuses every later message. The 
 
 With one broker, an acknowledgement means the event is in the broker's page cache, not yet on disk: `acks=all` has one replica to wait for, and Kafka leaves flushing to the operating system. A power loss right after the acknowledgement can lose an event whose row is already marked published. The row and its webhook stay in PostgreSQL, so the event can be published again. A second broker, not `fsync` on every message, is the usual cure, and stage 3d's single VPS doesn't have one.
 
-The fan-out consumer commits a Kafka offset only after the delivery rows for that event are committed in PostgreSQL. Auto-commit of offsets is off. A crash between the two makes Kafka hand the message over again, and the insert with `ON CONFLICT DO NOTHING` then adds nothing. Committing the offset first would drop the event whenever the Worker dies before the rows exist.
+The fan-out consumer commits a Kafka offset only after the delivery rows for that event are committed in PostgreSQL. Auto-commit of offsets is off. A crash between the two makes Kafka hand the message over again, and the insert with `ON CONFLICT DO NOTHING` then adds nothing. Committing the offset first would drop the event whenever the Worker dies before the rows exist. A batch keeps only the position and the header of each message, never its body, so its memory depends on `FanOut:BatchSize` alone. When the insert fails, the consumer seeks back to the first message of the batch and tries again after a backoff of 1 s doubling up to 30 s, so a PostgreSQL outage stalls fan-out instead of skipping events. A partition that a rebalance took away in the meantime is left to its new owner, which reads it again from the last committed offset. A `traceparent` header that is not a valid W3C trace context is dropped rather than allowed to fail the insert. A message that is not an event envelope can't become readable by waiting, since only the Worker writes the topic: it is logged with its partition and offset and committed.
 
-The delivery executor never holds a transaction across an HTTP call. It claims a delivery in a short transaction by setting a lease on the row, sends the request, and then writes the attempt and the new state (delivered, retry scheduled, or dead-lettered) in a second transaction that also releases the lease. That write applies only if the lease is still the executor's own. If the executor dies mid-attempt, the lease runs out and another replica takes the delivery; if it died after the subscriber's `200`, the request goes out a second time, which is the duplicate the subscriber deduplicates by event id. The lease is longer than the total timeout of one attempt, so an attempt that is still running is never taken over.
+The delivery executor never holds a transaction across an HTTP call. It claims a delivery in a short transaction by setting a lease on the row, sends the request, and then writes the attempt and the new state (delivered, retry scheduled, or dead-lettered) in a second transaction that also releases the lease. That write applies only if the lease is still the executor's own. If the executor dies mid-attempt, the lease runs out and another replica takes the delivery; if it died after the subscriber's `200`, the request goes out a second time, which is the duplicate the subscriber deduplicates by event id. The lease is `Delivery:RequestTimeout` plus 30 s, longer than the total timeout of one attempt, so an attempt that is still running is never taken over.
 
-Each order is tested by stopping the step in between. For the publisher the tests exist: an event the broker doesn't acknowledge is retried after its backoff while the rest of its batch is marked, failing rows don't hold back the rows behind them, an event larger than a real topic accepts is parked, a second publisher skips leased rows and takes them over once the lease has run out, the late first publisher's outcome is then ignored, and a pass stopped after handing events over still records their outcome. Stage 3b adds the same for the consumer, which must get a message again without a second delivery row when it stops before the offset commit, and for the executor, whose delivery must be attempted again once its lease has run out.
+Each order is tested by stopping the step in between. For the publisher: an event the broker doesn't acknowledge is retried after its backoff while the rest of its batch is marked, failing rows don't hold back the rows behind them, an event larger than a real topic accepts is parked, a second publisher skips leased rows and takes them over once the lease has run out, the late first publisher's outcome is then ignored, and a pass stopped after handing events over still records their outcome. For the consumer: a failed insert leaves the offset uncommitted and the batch is consumed again, and a message consumed twice adds no second delivery. For the executor: a delivery whose lease has run out is taken over by another executor, and the outcome the first one records late is ignored.
 
 The publisher wakes on a `NOTIFY` that a statement trigger on the outbox sends when an ingest transaction commits, and polls every `Outbox:PollInterval` in case a notification is lost, for example while its listening connection is being reopened. `NOTIFY` is not free: PostgreSQL serialises the commits of transactions that notified on a global lock. The ingest path pays this on every webhook; stage 7 measures it, and the poll alone is the fallback if it shows.
 
@@ -113,29 +113,33 @@ Kafka carries events from the outbox to fan-out and keeps them for replay and ot
 
 ### Two retry layers, on purpose
 
-Delivery to a subscriber is retried at two levels with different jobs. Inside one attempt, the standard resilience handler from `Microsoft.Extensions.Http.Resilience` (Polly) covers blips: a per-try timeout, a few retries with jitter over seconds, and a circuit breaker so a dead subscriber isn't hammered. Its total timeout stays well below the lease an executor holds on a delivery, so a slow subscriber can't make two replicas attempt the same delivery at once. If the attempt still fails, the next try is scheduled in PostgreSQL with exponential backoff over minutes to hours, and after the last one the event moves to the dead-letter table. That state survives Worker restarts and deploys, which in-memory retries can't. Keeping the layers separate avoids multiplied retries: nothing else on the path retries.
+Delivery to a subscriber is retried at two levels with different jobs. Inside one attempt, the standard resilience handler from `Microsoft.Extensions.Http.Resilience` (Polly) covers blips: a per-try timeout, a few retries with jitter over seconds, and a circuit breaker so a dead subscriber isn't hammered. Its total timeout stays well below the lease an executor holds on a delivery, so a slow subscriber can't make two replicas attempt the same delivery at once. If the attempt still fails, the next try is scheduled in PostgreSQL with backoff over minutes to hours, and after the last one the delivery is marked dead. That state survives Worker restarts and deploys, which in-memory retries can't. Keeping the layers separate avoids multiplied retries: nothing else on the path retries.
+
+With the defaults one attempt tries for at most `Delivery:RequestTimeout` (30 s): up to `Delivery:InnerRetries` (2) more tries of at most `Delivery:AttemptTimeout` (10 s) each, after a network error, `408`, `429` (honouring `Retry-After`) or `5xx`. A refused address is not retried. The circuit breaker is kept per subscriber host, so one dead endpoint doesn't open the breaker for others; while it is open, an attempt fails at once and counts like any other. Across attempts the schedule is `Delivery:RetryDelays` with `Delivery:RetryJitter`: 5 s, 5 min, 30 min, 2 h, 5 h, 10 h and 10 h, each ±20%, so eight attempts over about 27 hours.
 
 Polly also retries `POST`. That is acceptable here because delivery is at-least-once anyway and every request carries the event id for the subscriber to deduplicate on.
 
 ### Subscribers and fan-out
 
-*Planned* for stage 3b. A subscription is an endpoint that receives a tenant's webhooks from one provider: a URL, a signing secret and an active flag, keyed by tenant and provider. A tenant can have several for the same provider. There is no filter by event type; a subscriber gets everything the provider sends for that tenant.
+A subscription is an endpoint that receives a tenant's webhooks from one provider: a URL, a signing secret and an active flag, keyed by tenant and provider. A tenant can have several for the same provider. There is no filter by event type; a subscriber gets everything the provider sends for that tenant.
 
 Fan-out happens in the dispatcher, not at ingestion, so the request path stays one transaction of fixed size whatever the number of subscribers. For each consumed event the fan-out consumer reads the active subscriptions and inserts one delivery row per subscription, due immediately, with `ON CONFLICT DO NOTHING` on the event and subscription. That insert is what makes a redelivered Kafka message harmless. From there each delivery has its own status, attempt count and next attempt time, so one dead endpoint doesn't hold back the others.
 
-The set of subscribers is fixed when the event is first dispatched. A subscription added later doesn't receive older events, and one that is deactivated stops receiving attempts, including retries already scheduled. An event with no active subscription is marked as having nothing to deliver and its offset is committed.
+The set of subscribers is fixed when the event is first dispatched. A subscription added later doesn't receive older events, and one that is deactivated stops receiving attempts, including retries already scheduled. An event with no active subscription leaves no trace on the delivery side: no row is written and its offset is committed. Its webhook and outbox row are still in PostgreSQL.
 
-Any `2xx` is success. Everything else is a failed attempt: other status codes, redirects, timeouts and connection errors. Only the status code and the duration are recorded; the response body is read up to a small limit and never stored.
+Any `2xx` is success. Everything else is a failed attempt: other status codes, redirects, timeouts and connection errors. Only the status code and the duration are recorded; the response body is not read.
 
 Until the admin API arrives in stage 4, subscriptions are inserted with SQL, like tenant secrets.
 
 ### Dead letters are a status, not a table
 
-*Planned* for stage 3b. A delivery that has used up its retries keeps its row and gets the status `dead`. Moving it to a table of its own was the alternative. That would keep the working table smaller and let dead letters have a retention of their own, but it turns two state changes into moves between tables: dead-lettering becomes a `DELETE` plus an `INSERT` that must still check the lease, replay becomes the move back, and the admin API has to look in two places for a delivery's state. With a status, both are one `UPDATE`, the attempts stay attached to one id, and the cost is a partial index for the executor's claim (`WHERE status` is pending or retrying) and another for the list of dead letters. Dead letters are dropped with their monthly partition, which gives an operator the whole retention period to replay them.
+A delivery that has used up its retries keeps its row and gets the status `dead`. Moving it to a table of its own was the alternative. That would keep the working table smaller and let dead letters have a retention of their own, but it turns two state changes into moves between tables: dead-lettering becomes a `DELETE` plus an `INSERT` that must still check the lease, replay becomes the move back, and the admin API has to look in two places for a delivery's state. With a status, both are one `UPDATE`, the attempts stay attached to one id, and the cost is a partial index for the executor's claim (`WHERE status = 'pending'`; a scheduled retry is a pending row that isn't due yet) and another for the list of dead letters. Dead letters are dropped with their monthly partition, which gives an operator the whole retention period to replay them.
 
 ### Every attempt runs from PostgreSQL
 
-*Planned* for stage 3b. A failed attempt leaves a delivery row with the time of the next one. Something has to pick it up when that time comes, and the same component can just as well make the first attempt. So the Kafka consumer only fans out, and one executor makes every attempt from the delivery rows: it claims the rows that are due with `FOR UPDATE SKIP LOCKED` and a lease, so replicas share the work, and sends up to `Delivery:MaxConcurrency` requests at a time. It wakes on `NOTIFY` when new deliveries are inserted and polls for retries that have come due.
+A failed attempt leaves a delivery row with the time of the next one. Something has to pick it up when that time comes, and the same component can just as well make the first attempt. So the Kafka consumer only fans out, and one executor makes every attempt from the delivery rows: it claims the rows that are due with `FOR UPDATE SKIP LOCKED` and a lease, so replicas share the work, and sends up to `Delivery:MaxConcurrency` requests at a time. It wakes on `NOTIFY` when new deliveries are inserted, and otherwise sleeps until the next retry is due, at most `Delivery:PollInterval`.
+
+One subscriber with a backlog must not take every slot. The claim counts the leases each subscription already holds, across replicas, and keeps no more than `Delivery:PerSubscriptionConcurrency` in flight for one subscription; the rest wait for a later claim while other subscriptions go on. Each subscription below its limit offers its oldest due rows through an index on subscription and due time, and the oldest of those are claimed. A subscription with a million due rows therefore costs the claim one index probe, not a walk past its backlog; the price is one probe per subscription on every claim, which stage 7 measures. Counting across replicas needs one claim at a time, so the claim takes a transaction-level advisory lock for its one statement.
 
 What this buys:
 
@@ -155,8 +159,6 @@ The trace context that arrives in the Kafka message is stored on the delivery ro
 
 ### Outgoing requests: signed and confined to public addresses
 
-*Planned* for stage 3b, before the first public deploy.
-
 **Signature.** A subscriber has to be able to tell that a request comes from the gateway, and the provider's own signature can't serve: the stored body is not byte-identical to what the provider signed (see [Storage layout](#storage-layout)). Each request is signed with the subscription's secret following the [Standard Webhooks](https://www.standardwebhooks.com/) specification: the headers `webhook-id` (the stable event id), `webhook-timestamp` (the time of this attempt) and `webhook-signature` (`v1,` and the base64 HMAC-SHA256 of `<id>.<timestamp>.<body>`). The id and the timestamp are inside the signed content, so a captured request can't be replayed under a new id and stops verifying once the subscriber's tolerance window has passed. Every retry is signed again with its own timestamp. During a rotation the header carries one signature per active secret, at most two, the same rule the gateway applies to incoming webhooks. A published format means a subscriber can verify with an existing library instead of code written for this gateway.
 
 **SSRF.** Subscriber URLs are data that the gateway fetches from inside its own network, next to PostgreSQL, Kafka, Redis and the cloud metadata endpoint. Without a check, a subscription pointing at `http://169.254.169.254/` or `http://postgres:5432/` turns the Worker into a proxy into that network. The checks:
@@ -164,7 +166,7 @@ The trace context that arrives in the Kafka message is stored on the delivery ro
 - Only `https` URLs without credentials in them are accepted.
 - The address is checked when the connection is made, not when the subscription is saved. The handler's connect callback resolves the host, refuses every address that is not public (loopback, private, link-local, carrier-grade NAT, unique-local and IPv4-mapped IPv6, multicast, unspecified), and connects to the address it has just checked. Checking the URL at registration alone would not hold: the name can resolve to a public address then and to a private one at delivery time.
 - Redirects are not followed. A `3xx` is a failed attempt, so a public endpoint can't forward the request inwards.
-- No proxy from the environment is used, and the response is read up to a fixed limit.
+- No proxy from the environment is used, and the response body is not read.
 
 `Delivery:AllowPrivateNetworks` turns the address check off so that tests and local runs can deliver to a server on the same machine. It defaults to `false` and is never set in `deploy/`.
 
@@ -182,19 +184,21 @@ The admin API is a pure OAuth 2.0 resource server: `AddJwtBearer` with the Entra
 
 ### Storage layout
 
-The `webhooks` table is partitioned by month, so that old data can be removed by dropping whole partitions, which is instant and leaves no bloat for `VACUUM`, unlike large `DELETE`s. Dropping them on a retention schedule is *planned* for stage 3b, in the Worker; until then nothing is removed.
+The `webhooks` table is partitioned by month, so that old data can be removed by dropping whole partitions, which is instant and leaves no bloat for `VACUUM`, unlike large `DELETE`s. The outgoing `deliveries` and `delivery_attempts` are partitioned by month too, on the receive time of their event, so a webhook, its deliveries and their attempts age together and leave together. Partitions whose whole month is older than `Retention:Webhooks` are dropped by the Worker. Dropping a partition locks its parent table, so each drop gives up after two seconds of waiting, like creation, and ingestion can pause for that long once a month; the retention must be longer than the retry schedule, or a retry could come due after its webhook is gone, and the Worker refuses to start otherwise.
 
-The API creates the partitions for the current and the next month in the background, at startup and every six hours. A default partition catches a row whose month doesn't exist yet, so a late partition never rejects a webhook. When the month is created, its rows are moved out of the default partition in the same transaction. That transaction locks the table against inserts while it runs, and gives up when it has waited two seconds for either of its two locks. So behind a long transaction that holds the default partition (a dump, for example) the partition is delayed and ingestion pauses for a few seconds per attempt, up to two for each lock, instead of queueing behind that transaction for as long as it runs; the next attempt follows a minute later. Moving the rows is not covered by the timeout: it takes as long as the default partition is large, which is why creation runs a month ahead and that partition stays near empty.
+The API creates the `webhooks` partitions for the current and the next month in the background, at startup and every six hours; the Worker does the same for the two delivery tables, every `Retention:Interval`, and runs the retention in the same pass. One replica at a time runs the retention, under an advisory lock. A default partition catches a row whose month doesn't exist yet, so a late partition never rejects a webhook. When the month is created, its rows are moved out of the default partition in the same transaction. That transaction locks the table against inserts while it runs, and gives up when it has waited two seconds for either of its two locks. So behind a long transaction that holds the default partition (a dump, for example) the partition is delayed and ingestion pauses for a few seconds per attempt, up to two for each lock, instead of queueing behind that transaction for as long as it runs; the next attempt follows a minute later. Moving the rows is not covered by the timeout: it takes as long as the default partition is large, which is why creation runs a month ahead and that partition stays near empty.
 
 Partitioning rules out the obvious place for the deduplication index. PostgreSQL requires a unique index on a partitioned table to include the partition key, and with the receive time in the index a retry that arrives later would never collide with the original. So the key `(tenant_id, provider, delivery_id)` lives in a small table, `webhook_keys`, that is not partitioned. Ingestion inserts the key with `ON CONFLICT DO NOTHING` in the same transaction as the webhook and the outbox row. No inserted row means a duplicate, and when two replicas receive the same delivery at once the index decides, not a check made before the insert.
 
-*Planned* for stage 3b: keys are kept for a deduplication window that is longer than any provider's retry schedule, then deleted in small batches. The rows are narrow, so this is the one place where `DELETE` costs less than a second partitioning scheme. A redelivery that arrives after the window is stored as a new webhook. Until that job exists, keys are kept forever and a delivery id is never accepted twice.
+Keys are kept for `Retention:DeduplicationKeys`, a window longer than any provider's retry schedule, then deleted in batches of `Retention:BatchSize`. The rows are narrow, so this is the one place where `DELETE` costs less than a second partitioning scheme. A redelivery that arrives after the window is stored as a new webhook. Published outbox rows are deleted the same way after `Retention:PublishedOutbox`, and rows never published once their webhook has gone.
 
 Webhook bodies are stored as `jsonb`, with a GIN index only where the admin API searches inside them. That keeps a body queryable but not byte-identical: PostgreSQL normalizes whitespace and key order, so the provider's signature can't be checked again against the stored body and is not passed on to subscribers. A verified body that PostgreSQL can't store as `jsonb`, such as one with a `\u0000` escape or a number beyond the range of `numeric`, is answered `400`, and nothing of it is kept. So is a body with a number whose exponent is beyond ±32: `jsonb` keeps numbers as `numeric` and prints them in full, so the 10 bytes `[1e131000]` would come back as 131,003 characters, and a body of a few dozen kilobytes could print as more than a gigabyte. Real webhooks don't write numbers like that. With the bound, a body prints at most about seven times larger than it arrived (`1e32,` becomes 35 bytes), and the ingest statement measures what it prints: a body whose `jsonb` text wouldn't fit in a published event, 16 MiB less 64 KiB for the envelope, is answered `400` too, rather than accepted and then never published. The measurement prints each body once more inside the transaction; stage 7 will show what that costs.
 
 An outbox row points at its webhook by id and receive time instead of copying the body. It keeps the W3C `traceparent` of the request that delivered it, the size of the body as `jsonb` prints it, for the publisher's byte budget, and the publisher's state: when it is due, its claim token, attempts, and when and why it was parked.
 
-Stage 2 called the incoming table `deliveries`. The name now belongs to the outgoing deliveries of stage 3b, one row per event and subscriber, and a migration renamed the incoming tables to `webhooks` and `webhook_keys`, together with the monthly partitions and their indexes that already existed. `delivery_id` keeps its name: it is the provider's own term for the id of a webhook.
+A delivery row is one event for one subscription: its status (`pending`, `delivered`, `dead` or `cancelled`), attempt count, next due time, claim token, last status code and error, and the `traceparent` from the Kafka message. A unique key on the event and the subscription makes fan-out idempotent. Every attempt adds a row to `delivery_attempts` with its start, duration, status code and error. `subscriptions` and `subscription_secrets` are small and not partitioned; a secret has an optional expiry, and the two newest unexpired ones sign.
+
+Stage 2 called the incoming table `deliveries`. The name now belongs to the outgoing deliveries, one row per event and subscriber, and a migration renamed the incoming tables to `webhooks` and `webhook_keys`, together with the monthly partitions and their indexes that already existed. `delivery_id` keeps its name: it is the provider's own term for the id of a webhook.
 
 EF Core serves migrations and ordinary reads such as the secret lookup. The ingest transaction is hand-written SQL through Npgsql, because EF Core can't express `ON CONFLICT DO NOTHING`. It is three statements in one explicit transaction; folding them into a single round trip waits for the benchmarks of stage 7.
 
@@ -292,6 +296,21 @@ The Worker publishes every stored webhook to the topic `Kafka:Topic` (`webhooks`
 
 The body is the one stored in PostgreSQL, so it is not byte-identical to what the provider sent (see [Storage layout](#storage-layout)). Ingestion refuses a body that would make the event larger than 16 MiB, so an event is parked for its size only when the topic accepts less. The Worker warns at startup when an existing topic accepts less, and its Kafka clients never let a broker create the topic on their behalf with the broker's defaults. The producer uses `acks=all` with idempotence and LZ4 compression. Delivery is at-least-once: consumers deduplicate on `id`.
 
+### Delivered requests
+
+Each delivery is a `POST` to the subscription's URL with the same JSON envelope as the Kafka message (see [Published events](#published-events)) and these headers:
+
+| Header | Content |
+|---|---|
+| `Content-Type` | `application/json` |
+| `webhook-id` | The event id. It is the same on every attempt and for every subscription; deduplicate on it. |
+| `webhook-timestamp` | Unix seconds of this attempt. |
+| `webhook-signature` | `v1,` and the base64 HMAC-SHA256 of `<webhook-id>.<webhook-timestamp>.<body>`, one per active secret, separated by spaces. |
+
+A subscription secret has the Standard Webhooks form `whsec_` and the base64 of the key, 24 to 64 bytes; 32 random bytes is the usual choice. Up to two unexpired secrets sign, the newest first. A delivery whose subscription has no usable secret is not sent: the attempt is recorded as failed and retried on the schedule, so a secret added in time still saves it.
+
+The trace context is kept on the delivery row but not sent: a subscriber is outside the gateway's trace, and a `traceparent` from the gateway would tie their traces to ours.
+
 ### Configuration
 
 Settings come from `appsettings.json`, environment variables (use `__` as the separator, e.g. `Ingestion__MaxBodyBytes`) and, in Development, user secrets. All options are validated at startup: an invalid value stops the process with a message naming the setting.
@@ -311,8 +330,25 @@ Settings come from `appsettings.json`, environment variables (use `__` as the se
 | `Outbox:BatchSize` | `100` | 1 to 1000 | Outbox rows claimed per pass |
 | `Outbox:MaxBatchBytes` | `8388608` | 64 KiB to 256 MiB | Bodies claimed per pass, measured as `jsonb` prints them; the first due row is taken whatever its size. The Worker holds them as .NET strings and builds each envelope, so a pass takes about two to three times this in memory |
 | `Outbox:PollInterval` | `00:00:10` | 1 s to 5 min | How often the publisher looks for rows when no `NOTIFY` arrives |
+| `Kafka:ConsumerGroup` | `hookgate-fanout` | Kafka group id | Consumer group of the fan-out consumer; replicas in one group share the partitions |
+| `FanOut:BatchSize` | `100` | 1 to 1000 | Messages fanned out in one insert and one offset commit |
+| `FanOut:BatchWait` | `00:00:00.100` | 0 to 5 s | How long the consumer waits to fill a batch after its first message |
+| `Delivery:MaxConcurrency` | `32` | 1 to 1000 | Requests to subscribers in flight per Worker |
+| `Delivery:PerSubscriptionConcurrency` | `4` | 1 to 100 | Requests in flight to one subscription, across all Workers |
+| `Delivery:PollInterval` | `00:00:05` | 1 s to 5 min | Longest sleep of the executor when no `NOTIFY` arrives |
+| `Delivery:AttemptTimeout` | `00:00:10` | 1 s to 1 min | Timeout of one HTTP try, and of connecting |
+| `Delivery:RequestTimeout` | `00:00:30` | 2 s to 5 min, above `AttemptTimeout` | Total time of one attempt with its inner retries. Deliveries are leased for this plus 30 s, and the Worker's shutdown timeout is at least this plus 15 s |
+| `Delivery:InnerRetries` | `2` | 0 to 5 | Tries after the first within one attempt |
+| `Delivery:RetryDelays` | 5 s, 5 min, 30 min, 2 h, 5 h, 10 h, 10 h | 1 to 20 delays, each 1 s to 1 day | Delay before each next attempt; one more attempt than delays. As an array: `Delivery__RetryDelays__0=00:00:05`, … |
+| `Delivery:RetryJitter` | `0.2` | 0 to 0.5 | Each delay is spread by up to this fraction either way |
+| `Delivery:AllowPrivateNetworks` | `false` | `true`, `false` | Deliver to private and loopback addresses. Tests and local runs only; on in Development |
+| `Retention:Webhooks` | `90.00:00:00` | 7 to 3650 days, above the whole retry schedule plus a day | Age after which the months of webhooks, deliveries and attempts are dropped |
+| `Retention:DeduplicationKeys` | `30.00:00:00` | 1 to 365 days | How long a delivery id is remembered |
+| `Retention:PublishedOutbox` | `1.00:00:00` | 1 h to 30 days | How long a published outbox row is kept |
+| `Retention:Interval` | `01:00:00` | 1 min to 1 day | How often partitions are created and retention runs |
+| `Retention:BatchSize` | `1000` | 100 to 100000 | Rows per `DELETE` |
 
-The `ConnectionStrings`, `Database`, `Ingestion` settings belong to the API (the Worker reads only the connection string); `Kafka` and `Outbox` belong to the Worker.
+The `ConnectionStrings`, `Database`, `Ingestion` settings belong to the API (the Worker reads only the connection string); `Kafka`, `Outbox`, `FanOut`, `Delivery` and `Retention` belong to the Worker.
 
 Logs are JSON lines on stdout outside Development and single-line text in Development.
 
@@ -328,9 +364,11 @@ The ingestion tests send signed requests through the real API on a fake clock. T
 
 The publishing tests run the outbox publisher against real PostgreSQL with a real broker or a scripted one, as listed in [Where a crash may land](#where-a-crash-may-land), and run the API and the Worker side by side with a poll interval of five minutes, so that a webhook reaching Kafka within seconds proves the `NOTIFY` wake-up. A migration test upgrades a stage 2 schema with a partition and rows in it.
 
+The delivery tests send to a real HTTPS server on loopback with a certificate made for the test; they trust that one certificate and allow private networks, and change nothing else in the Worker's handler. They cover the signature and the envelope, rotation and expiry of subscription secrets, retries on a fake clock until the delivery is dead, a redirect that is not followed, a loopback subscriber refused when private networks are not allowed, a deactivated subscription, a webhook that is gone, a lease taken over, and the limit per subscription. The fan-out tests run the consumer against a real topic, and the retention tests drop real partitions. One test runs the API and the Worker together, from the signed webhook to the subscriber's request. Polly's retries inside an attempt are off in tests on a fake clock, which would never let their delays pass.
+
 ## CI/CD
 
-- **CI** (`.github/workflows/ci.yml`) runs on every pull request and push to `main`: Release build with warnings as errors, all tests including Testcontainers, and a smoke test that brings up the Compose stack, waits for `/health/ready` of the API and the Worker, sends a signed webhook and waits until its outbox row is published.
+- **CI** (`.github/workflows/ci.yml`) runs on every pull request and push to `main`: Release build with warnings as errors, all tests including Testcontainers, and a smoke test that brings up the Compose stack, waits for `/health/ready` of the API and the Worker, sends a signed webhook and waits until its outbox row is published, then subscribes an endpoint whose host never resolves and waits for a failed attempt with a retry scheduled.
 - **AI review** (`.github/workflows/ai-review.yml`) runs on pull requests: Gemini reviews the diff against the invariants and conventions in `CLAUDE.md` and keeps one comment per pull request, updated on every push with which earlier problems were fixed. It is a second opinion, not a gate.
 - **Deployment** (*planned*): images go to GHCR tagged with the commit SHA. A tagged release or a manual run, after approval in the `production` environment, deploys that exact image to a VPS over SSH with Docker Compose behind Caddy, and rolls back automatically if the new version does not become ready.
 
@@ -362,8 +400,8 @@ Not measured yet. Stage 7 adds BenchmarkDotNet for the hot path (signature verif
 | 1 | Solution, Minimal API, validated options, logging, health checks, Compose, CI | done |
 | 2 | Ingestion: per-provider endpoints, HMAC with two active secrets, timestamp window, dedup, webhook and outbox in one transaction, time-partitioned webhooks table | done |
 | 3a | Publishing: Worker host, Kafka in Compose, outbox publisher with `NOTIFY` wake-up, rows marked published only after the broker's acknowledgement, event envelope with trace context | done |
-| 3b | Delivery: subscriptions and fan-out consumer (offsets committed only after the delivery rows are stored), delivery executor working from PostgreSQL with a lease, typed `HttpClient` with the standard resilience handler per subscriber host, signed outgoing requests, SSRF protection, scheduled retries with backoff, dead letters as a status, retention jobs | next |
-| 3c | Protection and deployment: in-process rate limit on ingestion, images in GHCR, `deploy/compose.prod.yaml` with per-container memory limits, Caddy, a deploy script with rollback and `deploy.yml`, all run against local Docker | planned |
+| 3b | Delivery: subscriptions and fan-out consumer (offsets committed only after the delivery rows are stored), delivery executor working from PostgreSQL with a lease, an `HttpClient` from `IHttpClientFactory` with the standard resilience handler per subscriber host, signed outgoing requests, SSRF protection, scheduled retries with backoff, dead letters as a status, retention jobs | done |
+| 3c | Protection and deployment: in-process rate limit on ingestion, images in GHCR, `deploy/compose.prod.yaml` with per-container memory limits, Caddy, a deploy script with rollback and `deploy.yml`, all run against local Docker | next |
 | 3d | First deploy to a VPS: server setup, measured memory in this README | waits for a VPS |
 | 4 | Admin API secured by Microsoft Entra ID (bearer tokens, app roles `admin` and `viewer`): tenants, providers, subscriptions, secret rotation, deliveries, replay | planned |
 | 5 | Redis: tenant config and secret cache with invalidation, deduplication pre-check (read before the transaction, written only after the commit), distributed rate limiting | planned |
