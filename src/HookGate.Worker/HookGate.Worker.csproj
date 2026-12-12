@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <RootNamespace>HookGate.Worker</RootNamespace>
+    <UserSecretsId>hookgate-worker</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="HookGate.UnitTests" />
+    <InternalsVisibleTo Include="HookGate.IntegrationTests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../HookGate.Hosting/HookGate.Hosting.csproj" />
+    <ProjectReference Include="../HookGate.Infrastructure/HookGate.Infrastructure.csproj" />
+  </ItemGroup>
+
+</Project>

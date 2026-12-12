@@ -2,10 +2,10 @@ using HookGate.Infrastructure.Persistence;
 
 namespace HookGate.Api.Hosting;
 
-internal sealed class DeliveryPartitionService(
-    DeliveryPartitions partitions,
+internal sealed class WebhookPartitionService(
+    WebhookPartitions partitions,
     TimeProvider timeProvider,
-    ILogger<DeliveryPartitionService> logger) : BackgroundService
+    ILogger<WebhookPartitionService> logger) : BackgroundService
 {
     private const int MonthsAhead = 1;
 
@@ -21,12 +21,12 @@ internal sealed class DeliveryPartitionService(
             {
                 foreach (var partition in await partitions.EnsureAsync(timeProvider.GetUtcNow(), MonthsAhead, stoppingToken))
                 {
-                    logger.DeliveryPartitionCreated(partition);
+                    logger.WebhookPartitionCreated(partition);
                 }
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
-                logger.DeliveryPartitionsFailed(exception);
+                logger.WebhookPartitionsFailed(exception);
                 delay = RetryDelay;
             }
 

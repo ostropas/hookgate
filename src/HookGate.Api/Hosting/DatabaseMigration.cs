@@ -1,4 +1,4 @@
-using HookGate.Api.Configuration;
+using HookGate.Hosting;
 using HookGate.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;

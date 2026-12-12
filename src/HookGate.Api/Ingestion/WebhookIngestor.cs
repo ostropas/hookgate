@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using HookGate.Api.Configuration;
 using HookGate.Core.Ingestion;
 using HookGate.Core.Providers;
@@ -16,6 +17,7 @@ internal sealed class WebhookIngestor(
     ILogger<WebhookIngestor> logger)
 {
     private const string MalformedTenantLabel = "(malformed)";
+    private const string UnstorableBody = "The body cannot be stored as JSON.";
 
     public async Task<IResult> HandleAsync(string providerName, string tenant, HttpContext context)
     {
@@ -44,9 +46,12 @@ internal sealed class WebhookIngestor(
             return TypedResults.Problem(statusCode: StatusCodes.Status401Unauthorized);
         }
 
-        if (!JsonPayload.IsWellFormed(body.Span))
+        switch (JsonPayload.Check(body.Span))
         {
-            return Unusable(tenant, provider, "The body is not valid JSON.");
+            case JsonPayloadStatus.Malformed:
+                return Unusable(tenant, provider, "The body is not valid JSON.");
+            case JsonPayloadStatus.Unstorable:
+                return Unusable(tenant, provider, UnstorableBody);
         }
 
         if (!provider.TryReadDeliveryId(Header, body.Span, out var deliveryId))
@@ -54,7 +59,7 @@ internal sealed class WebhookIngestor(
             return Unusable(tenant, provider, "The delivery id is missing or malformed.");
         }
 
-        var webhook = new IncomingWebhook(Guid.CreateVersion7(now), tenant, provider.Name, deliveryId, now, body);
+        var webhook = new IncomingWebhook(Guid.CreateVersion7(now), tenant, provider.Name, deliveryId, now, body, CurrentTraceParent());
         switch (await webhookStore.StoreAsync(webhook, cancellationToken))
         {
             case StoreOutcome.Stored:
@@ -66,7 +71,7 @@ internal sealed class WebhookIngestor(
                 return TypedResults.Ok();
 
             default:
-                return Unusable(tenant, provider, "The body cannot be stored as JSON.");
+                return Unusable(tenant, provider, UnstorableBody);
         }
     }
 
@@ -101,6 +106,9 @@ internal sealed class WebhookIngestor(
 
         return secrets.Count == 0 ? VerificationFailure.NoActiveSecret : VerificationFailure.SignatureMismatch;
     }
+
+    private static string? CurrentTraceParent() =>
+        Activity.Current is { IdFormat: ActivityIdFormat.W3C } activity ? activity.Id : null;
 
     private ProblemHttpResult Unusable(string tenant, WebhookProvider provider, string detail)
     {

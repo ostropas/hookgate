@@ -1,4 +1,4 @@
-using HookGate.Api.Configuration;
+using HookGate.Hosting;
 
 namespace HookGate.UnitTests.Configuration;
 

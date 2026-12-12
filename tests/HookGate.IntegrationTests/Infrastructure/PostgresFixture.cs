@@ -28,6 +28,17 @@ public sealed class PostgresFixture : IAsyncLifetime
         await context.Database.MigrateAsync();
     }
 
+    public async Task<string> CreateMigratedDatabaseAsync(CancellationToken cancellationToken)
+    {
+        var connectionString = await CreateEmptyDatabaseAsync(cancellationToken);
+        await using var dataSource = NpgsqlDataSource.Create(connectionString);
+        var options = new DbContextOptionsBuilder<HookGateDbContext>().UseNpgsql(dataSource).Options;
+        await using var context = new HookGateDbContext(options);
+        await context.Database.MigrateAsync(cancellationToken);
+
+        return connectionString;
+    }
+
     public async Task<string> CreateEmptyDatabaseAsync(CancellationToken cancellationToken)
     {
         var name = $"empty_{Guid.NewGuid():n}";

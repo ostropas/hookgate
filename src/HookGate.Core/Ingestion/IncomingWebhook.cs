@@ -6,4 +6,5 @@ public sealed record IncomingWebhook(
     string Provider,
     string DeliveryId,
     DateTimeOffset ReceivedAt,
-    ReadOnlyMemory<byte> Body);
+    ReadOnlyMemory<byte> Body,
+    string? TraceParent = null);
