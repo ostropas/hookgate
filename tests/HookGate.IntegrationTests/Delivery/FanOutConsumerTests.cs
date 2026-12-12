@@ -149,10 +149,24 @@ public sealed class FanOutConsumerTests(PostgresFixture postgres, KafkaFixture k
         }
     }
 
+    // A group the broker has only just seen may have no coordinator yet; that answer is retried, not failed on.
     private Offset CommittedOffset()
     {
         using var reader = new ConsumerBuilder<Ignore, Ignore>(new ConsumerConfig { BootstrapServers = kafka.BootstrapServers, GroupId = _group }).Build();
-        return reader.Committed([new TopicPartition(_topic, 0)], TimeSpan.FromSeconds(5)).Single().Offset;
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (true)
+        {
+            try
+            {
+                return reader.Committed([new TopicPartition(_topic, 0)], TimeSpan.FromSeconds(5)).Single().Offset;
+            }
+            catch (KafkaException exception) when (
+                exception.Error.Code is ErrorCode.NotCoordinatorForGroup or ErrorCode.GroupLoadInProgress or ErrorCode.GroupCoordinatorNotAvailable
+                && DateTime.UtcNow < deadline)
+            {
+                Thread.Sleep(200);
+            }
+        }
     }
 
     private static async Task EventuallyAsync(Func<Task<bool>> condition)
