@@ -79,7 +79,7 @@ services:
     # The Worker exits after a fatal producer error and expects to be started again.
     restart: unless-stopped
     ports:
-      # Health endpoints only; nothing else listens. Not published in deploy/.
+      # Health endpoints only; nothing else listens. deploy/ publishes them on loopback only.
       - "8081:8080"
     depends_on:
       postgres:

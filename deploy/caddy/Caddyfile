@@ -1,0 +1,32 @@
+{
+	email {$ACME_EMAIL}
+}
+
+{$HOOKGATE_DOMAIN} {
+	# Request headers carry signatures; the access log keeps the request line, status and timing only.
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>headers delete
+				resp_headers delete
+			}
+		}
+	}
+
+	# Matches the largest Ingestion:MaxBodyBytes the API accepts.
+	request_body {
+		max_size 10MB
+	}
+
+	# Only ingestion is public. Health endpoints stay on loopback for deploy.sh; the admin API arrives in stage 4.
+	# Caddy sets X-Forwarded-For to the address it saw and ignores one sent by the client.
+	handle /webhooks/* {
+		reverse_proxy api:8080
+	}
+
+	handle {
+		respond 404
+	}
+}
