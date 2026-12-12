@@ -1,6 +1,7 @@
 using HookGate.Api.Configuration;
 using HookGate.Api.Hosting;
 using HookGate.Api.Ingestion;
+using HookGate.Api.Protection;
 using HookGate.Hosting;
 using HookGate.Infrastructure;
 using Microsoft.Extensions.Options;
@@ -12,6 +13,7 @@ builder.Services.AddHookGateOptions();
 builder.Services.AddPostgres();
 builder.Services.AddHookGateInfrastructure();
 builder.Services.AddIngestion();
+builder.Services.AddIngestionProtection();
 builder.Services.AddHostedService<WebhookPartitionService>();
 builder.Services.AddProblemDetails();
 builder.Services.AddHookGateHealthChecks();
@@ -20,6 +22,7 @@ var app = builder.Build();
 
 app.UseExceptionHandler();
 app.UseStatusCodePages();
+app.UseIngestionProtection();
 
 app.MapHookGateHealthChecks();
 app.MapIngestionEndpoints();

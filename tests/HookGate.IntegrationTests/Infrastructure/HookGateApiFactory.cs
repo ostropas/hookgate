@@ -12,6 +12,8 @@ public sealed class HookGateApiFactory(string postgresConnectionString) : WebApp
 
     public Dictionary<string, string> Settings { get; } = [];
 
+    public Action<IServiceCollection>? ConfigureServices { get; init; }
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Testing");
@@ -24,6 +26,11 @@ public sealed class HookGateApiFactory(string postgresConnectionString) : WebApp
         if (Clock is { } clock)
         {
             builder.ConfigureTestServices(services => services.Replace(ServiceDescriptor.Singleton(clock)));
+        }
+
+        if (ConfigureServices is { } configure)
+        {
+            builder.ConfigureTestServices(configure);
         }
     }
 }
