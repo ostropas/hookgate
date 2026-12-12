@@ -4,7 +4,7 @@ A webhook ingestion gateway on .NET 10. It accepts signed webhooks from several 
 
 The point of the project is the hard parts of ingestion done properly: a success response only after a durable commit, signature checks that don't leak timing, deduplication that survives retries and replica races, delivery semantics stated honestly, and performance claims backed by measurements.
 
-> **Status:** stages 1 and 2 of 7 are done: the skeleton and ingestion. Stage 3 lands in parts; publishing from the outbox to Kafka, delivery to subscribers, rate limiting and the deployment pipeline are in place. The first deploy to a VPS is next. Sections marked *planned* describe the agreed design, not code that exists yet. See [Roadmap](#roadmap).
+> **Status:** in progress. Ingestion, publishing to Kafka, delivery to subscribers with retries and dead letters, rate limiting, and a deploy pipeline with automatic rollback work today, tested against real PostgreSQL and Kafka (stages 1 to 3c). Still to come: a live deployment (3d), the admin API (4), Redis (5), observability (6) and measured performance numbers (7). Sections marked *planned* describe the agreed design, not code that exists yet. See [Roadmap](#roadmap).
 
 ## Architecture
 
@@ -456,3 +456,7 @@ Not measured yet. Stage 7 adds BenchmarkDotNet for the hot path (signature verif
 | 7 | Performance: BenchmarkDotNet and k6, numbers and hardware in this README | planned |
 | 8 | Optional: delivery analytics in ClickHouse via the Kafka table engine, Grafana dashboard | optional |
 | 9 | Optional: k3s, Helm chart and Argo CD on the VPS | optional |
+
+## License
+
+MIT, see [LICENSE](LICENSE).

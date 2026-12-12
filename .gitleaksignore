@@ -1,0 +1,6 @@
+# The signing secret of the Standard Webhooks specification's example, used as a test vector. It is public and signs
+# nothing real.
+d6d0a21735422b9d86956c18c9b534c81794279a:tests/HookGate.IntegrationTests/Delivery/DeliveryData.cs:generic-api-key:11
+a7c312195a0dbe73bca3f1aa93b237d8d2175793:tests/HookGate.UnitTests/Delivery/StandardWebhookSignatureTests.cs:generic-api-key:9
+tests/HookGate.IntegrationTests/Delivery/DeliveryData.cs:generic-api-key:11
+tests/HookGate.UnitTests/Delivery/StandardWebhookSignatureTests.cs:generic-api-key:9
