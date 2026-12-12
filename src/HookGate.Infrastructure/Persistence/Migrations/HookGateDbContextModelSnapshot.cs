@@ -22,6 +22,145 @@ namespace HookGate.Infrastructure.Persistence.Migrations
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.Entity("HookGate.Infrastructure.Persistence.Delivery", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityAlwaysColumn(b.Property<long>("Id"));
+
+                    b.Property<DateTimeOffset>("EventReceivedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("event_received_at");
+
+                    b.Property<int>("Attempts")
+                        .HasColumnType("integer")
+                        .HasColumnName("attempts");
+
+                    b.Property<DateTimeOffset>("AvailableAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("available_at");
+
+                    b.Property<Guid?>("ClaimToken")
+                        .HasColumnType("uuid")
+                        .HasColumnName("claim_token");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("completed_at");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<Guid>("EventId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("event_id");
+
+                    b.Property<string>("LastError")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("last_error");
+
+                    b.Property<int?>("LastStatusCode")
+                        .HasColumnType("integer")
+                        .HasColumnName("last_status_code");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("provider");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("status");
+
+                    b.Property<Guid>("SubscriptionId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("subscription_id");
+
+                    b.Property<string>("TenantId")
+                        .IsRequired()
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)")
+                        .HasColumnName("tenant_id");
+
+                    b.Property<string>("TraceParent")
+                        .HasMaxLength(55)
+                        .HasColumnType("character varying(55)")
+                        .HasColumnName("traceparent");
+
+                    b.HasKey("Id", "EventReceivedAt")
+                        .HasName("deliveries_pkey");
+
+                    b.HasIndex("CompletedAt")
+                        .HasDatabaseName("deliveries_dead_idx")
+                        .HasFilter("status = 'dead'");
+
+                    b.HasIndex("SubscriptionId")
+                        .HasDatabaseName("deliveries_leased_idx")
+                        .HasFilter("status = 'pending' AND claim_token IS NOT NULL");
+
+                    b.HasIndex("SubscriptionId", "AvailableAt", "Id")
+                        .HasDatabaseName("deliveries_subscription_due_idx")
+                        .HasFilter("status = 'pending'");
+
+                    b.HasIndex("AvailableAt", "Id")
+                        .HasDatabaseName("deliveries_due_idx")
+                        .HasFilter("status = 'pending'");
+
+                    b.HasIndex("EventId", "EventReceivedAt", "SubscriptionId")
+                        .IsUnique()
+                        .HasDatabaseName("deliveries_event_subscription_key");
+
+                    b.ToTable("deliveries", null, t =>
+                        {
+                            t.HasCheckConstraint("deliveries_status", "status IN ('pending', 'delivered', 'dead', 'cancelled')");
+                        });
+                });
+
+            modelBuilder.Entity("HookGate.Infrastructure.Persistence.DeliveryAttempt", b =>
+                {
+                    b.Property<long>("DeliveryId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("delivery_id");
+
+                    b.Property<DateTimeOffset>("EventReceivedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("event_received_at");
+
+                    b.Property<int>("Number")
+                        .HasColumnType("integer")
+                        .HasColumnName("number");
+
+                    b.Property<int>("DurationMs")
+                        .HasColumnType("integer")
+                        .HasColumnName("duration_ms");
+
+                    b.Property<string>("Error")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("error");
+
+                    b.Property<DateTimeOffset>("StartedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("started_at");
+
+                    b.Property<int?>("StatusCode")
+                        .HasColumnType("integer")
+                        .HasColumnName("status_code");
+
+                    b.HasKey("DeliveryId", "EventReceivedAt", "Number")
+                        .HasName("delivery_attempts_pkey");
+
+                    b.ToTable("delivery_attempts", (string)null);
+                });
+
             modelBuilder.Entity("HookGate.Infrastructure.Persistence.OutboxMessage", b =>
                 {
                     b.Property<long>("Id")
@@ -80,11 +219,101 @@ namespace HookGate.Infrastructure.Persistence.Migrations
                     b.HasKey("Id")
                         .HasName("outbox_pkey");
 
+                    b.HasIndex("PublishedAt")
+                        .HasDatabaseName("outbox_published_idx")
+                        .HasFilter("published_at IS NOT NULL");
+
+                    b.HasIndex("EventReceivedAt")
+                        .HasDatabaseName("outbox_unpublished_received_idx")
+                        .HasFilter("published_at IS NULL");
+
                     b.HasIndex("AvailableAt", "Id")
                         .HasDatabaseName("outbox_due_idx")
                         .HasFilter("published_at IS NULL AND parked_at IS NULL");
 
                     b.ToTable("outbox", (string)null);
+                });
+
+            modelBuilder.Entity("HookGate.Infrastructure.Persistence.Subscription", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id")
+                        .HasDefaultValueSql("uuidv7()");
+
+                    b.Property<bool>("Active")
+                        .HasColumnType("boolean")
+                        .HasColumnName("active");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("provider");
+
+                    b.Property<string>("TenantId")
+                        .IsRequired()
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)")
+                        .HasColumnName("tenant_id");
+
+                    b.Property<string>("Url")
+                        .IsRequired()
+                        .HasMaxLength(2048)
+                        .HasColumnType("character varying(2048)")
+                        .HasColumnName("url");
+
+                    b.HasKey("Id")
+                        .HasName("subscriptions_pkey");
+
+                    b.HasIndex("TenantId", "Provider")
+                        .HasDatabaseName("subscriptions_active_idx")
+                        .HasFilter("active");
+
+                    b.ToTable("subscriptions", null, t =>
+                        {
+                            t.HasCheckConstraint("subscriptions_url_https", "url LIKE 'https://%'");
+                        });
+                });
+
+            modelBuilder.Entity("HookGate.Infrastructure.Persistence.SubscriptionSecret", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<DateTimeOffset?>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("expires_at");
+
+                    b.Property<string>("Secret")
+                        .IsRequired()
+                        .HasColumnType("text")
+                        .HasColumnName("secret");
+
+                    b.Property<Guid>("SubscriptionId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("subscription_id");
+
+                    b.HasKey("Id")
+                        .HasName("subscription_secrets_pkey");
+
+                    b.HasIndex("SubscriptionId")
+                        .HasDatabaseName("subscription_secrets_subscription_idx");
+
+                    b.ToTable("subscription_secrets", (string)null);
                 });
 
             modelBuilder.Entity("HookGate.Infrastructure.Persistence.TenantSecret", b =>
@@ -193,7 +422,20 @@ namespace HookGate.Infrastructure.Persistence.Migrations
                     b.HasKey("TenantId", "Provider", "DeliveryId")
                         .HasName("webhook_keys_pkey");
 
+                    b.HasIndex("ReceivedAt")
+                        .HasDatabaseName("webhook_keys_received_at_idx");
+
                     b.ToTable("webhook_keys", (string)null);
+                });
+
+            modelBuilder.Entity("HookGate.Infrastructure.Persistence.SubscriptionSecret", b =>
+                {
+                    b.HasOne("HookGate.Infrastructure.Persistence.Subscription", null)
+                        .WithMany()
+                        .HasForeignKey("SubscriptionId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("subscription_secrets_subscription_fkey");
                 });
 #pragma warning restore 612, 618
         }

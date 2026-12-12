@@ -22,7 +22,7 @@ public static class InfrastructureRegistration
 
         services.AddSingleton<ITenantSecretStore, PostgresTenantSecretStore>();
         services.AddSingleton<IWebhookStore, PostgresWebhookStore>();
-        services.AddSingleton<WebhookPartitions>();
+        services.AddSingleton<MonthlyPartitions>();
 
         return services;
     }

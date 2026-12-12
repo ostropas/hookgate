@@ -16,16 +16,16 @@ public sealed class WebhookPartitionTests(PostgresFixture postgres)
     {
         var receivedAt = new DateTimeOffset(2031, 3, 15, 12, 0, 0, TimeSpan.Zero);
         var webhook = new IncomingWebhook(Guid.CreateVersion7(receivedAt), "partition-test", "github", Guid.NewGuid().ToString(), receivedAt, "{}"u8.ToArray());
-        var partitions = new WebhookPartitions(postgres.DataSource);
+        var partitions = new MonthlyPartitions(postgres.DataSource);
 
         Assert.Equal(StoreOutcome.Stored, await new PostgresWebhookStore(postgres.DataSource).StoreAsync(webhook, TestContext.Current.CancellationToken));
         Assert.Equal("webhooks_default", await PartitionOfAsync(webhook.EventId));
 
-        var created = await partitions.EnsureAsync(receivedAt, monthsAhead: 0, TestContext.Current.CancellationToken);
+        var created = await partitions.EnsureAsync(PartitionedTable.Webhooks, receivedAt, monthsAhead: 0, TestContext.Current.CancellationToken);
 
         Assert.Equal(["webhooks_y2031m03"], created);
         Assert.Equal("webhooks_y2031m03", await PartitionOfAsync(webhook.EventId));
-        Assert.Empty(await partitions.EnsureAsync(receivedAt, monthsAhead: 0, TestContext.Current.CancellationToken));
+        Assert.Empty(await partitions.EnsureAsync(PartitionedTable.Webhooks, receivedAt, monthsAhead: 0, TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -35,7 +35,7 @@ public sealed class WebhookPartitionTests(PostgresFixture postgres)
         var firstInstantOfJanuary = new DateTimeOffset(2033, 1, 1, 0, 0, 0, TimeSpan.Zero);
         var webhook = new IncomingWebhook(Guid.CreateVersion7(firstInstantOfJanuary), "partition-test", "github", Guid.NewGuid().ToString(), firstInstantOfJanuary, "{}"u8.ToArray());
 
-        var created = await new WebhookPartitions(postgres.DataSource).EnsureAsync(now, monthsAhead: 1, TestContext.Current.CancellationToken);
+        var created = await new MonthlyPartitions(postgres.DataSource).EnsureAsync(PartitionedTable.Webhooks, now, monthsAhead: 1, TestContext.Current.CancellationToken);
         await new PostgresWebhookStore(postgres.DataSource).StoreAsync(webhook, TestContext.Current.CancellationToken);
 
         Assert.Equal(["webhooks_y2032m12", "webhooks_y2033m01"], created);
@@ -51,7 +51,7 @@ public sealed class WebhookPartitionTests(PostgresFixture postgres)
         // Its own application name tells this creator's lock wait from those of APIs started by other test classes.
         await using var creatorDataSource = NpgsqlDataSource.Create(
             new NpgsqlConnectionStringBuilder(postgres.ConnectionString) { ApplicationName = CreatorName }.ConnectionString);
-        var partitions = new WebhookPartitions(creatorDataSource);
+        var partitions = new MonthlyPartitions(creatorDataSource);
         var store = new PostgresWebhookStore(postgres.DataSource);
 
         await using (var blocker = await postgres.DataSource.OpenConnectionAsync(TestContext.Current.CancellationToken))
@@ -60,7 +60,7 @@ public sealed class WebhookPartitionTests(PostgresFixture postgres)
             await using var hold = new NpgsqlCommand("LOCK TABLE webhooks_default IN ACCESS SHARE MODE", blocker, longTransaction);
             await hold.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
 
-            var creation = Task.Run(() => partitions.EnsureAsync(receivedAt, monthsAhead: 0, TestContext.Current.CancellationToken));
+            var creation = Task.Run(() => partitions.EnsureAsync(PartitionedTable.Webhooks, receivedAt, monthsAhead: 0, TestContext.Current.CancellationToken));
             while (!creation.IsCompleted && !await IsWaitingForTheDefaultPartitionAsync(CreatorName))
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(20), TestContext.Current.CancellationToken);
@@ -75,7 +75,7 @@ public sealed class WebhookPartitionTests(PostgresFixture postgres)
             Assert.Equal("webhooks_default", await PartitionOfAsync(webhook.EventId));
         }
 
-        Assert.Equal(["webhooks_y2035m05"], await partitions.EnsureAsync(receivedAt, monthsAhead: 0, TestContext.Current.CancellationToken));
+        Assert.Equal(["webhooks_y2035m05"], await partitions.EnsureAsync(PartitionedTable.Webhooks, receivedAt, monthsAhead: 0, TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -84,7 +84,7 @@ public sealed class WebhookPartitionTests(PostgresFixture postgres)
         const int Writers = 8;
         const int WebhooksPerWriter = 40;
         var receivedAt = new DateTimeOffset(2036, 2, 10, 12, 0, 0, TimeSpan.Zero);
-        var partitions = new WebhookPartitions(postgres.DataSource);
+        var partitions = new MonthlyPartitions(postgres.DataSource);
         var store = new PostgresWebhookStore(postgres.DataSource);
 
         var writers = Enumerable.Range(0, Writers).Select(_ => Task.Run(async () =>
@@ -95,7 +95,7 @@ public sealed class WebhookPartitionTests(PostgresFixture postgres)
             }
         })).ToList();
         var replicas = Enumerable.Range(0, 2)
-            .Select(_ => Task.Run(() => partitions.EnsureAsync(receivedAt, monthsAhead: 0, TestContext.Current.CancellationToken)))
+            .Select(_ => Task.Run(() => partitions.EnsureAsync(PartitionedTable.Webhooks, receivedAt, monthsAhead: 0, TestContext.Current.CancellationToken)))
             .ToList();
 
         await Task.WhenAll(writers);
