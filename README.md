@@ -2,7 +2,7 @@
 
 A webhook ingestion gateway on .NET 10. It accepts signed webhooks from several providers for several tenants, verifies and deduplicates them, stores each one durably in PostgreSQL, publishes it to Kafka and delivers it to subscribers with retries and a dead-letter queue.
 
-The point of the project is the hard parts of ingestion done properly: a success response only after a durable commit, signature checks that don't leak timing, deduplication that survives retries and replica races, delivery semantics stated honestly, and performance claims backed by measurements.
+The point of the project is the hard parts of ingestion done properly: a success response only after a durable commit, signature checks that don't leak timing, deduplication that survives retries and replica races, and delivery semantics stated honestly.
 
 > **Status:** in progress. Ingestion, publishing to Kafka, delivery to subscribers with retries and dead letters, rate limiting, and a deploy pipeline with automatic rollback work today, tested against real PostgreSQL and Kafka (stages 1 to 3c). Still to come: a live deployment (3d), the admin API (4), Redis (5), observability (6) and measured performance numbers (7). Sections marked *planned* describe the agreed design, not code that exists yet. See [Roadmap](#roadmap).
 
